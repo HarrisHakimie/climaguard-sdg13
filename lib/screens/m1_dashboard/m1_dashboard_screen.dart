@@ -1,30 +1,30 @@
 // --- IMPORTS & EXTERNAL PACKAGES ---
-import 'dart:async'; // Provides Timer for the 10-second siren auto-stop
-import 'dart:convert'; // Provides jsonDecode for Open-Meteo and Nominatim API payloads
-import 'package:flutter/material.dart'; // Core Flutter widgets, dialogs, cards, and layout primitives
-import 'package:flutter_map/flutter_map.dart'; // OpenStreetMap tile rendering, risk circle, and GPS marker
-import 'package:geolocator/geolocator.dart'; // Device GPS permission checks and current coordinates
-import 'package:http/http.dart' as http; // HTTP GET requests to external REST APIs
-import 'package:latlong2/latlong.dart'; // LatLng coordinate container used by flutter_map
-import '../../theme/app_theme.dart'; // ClimaColors palette and light/dark theme tokens
-import 'siren_stub.dart' if (dart.library.js_interop) 'siren_web.dart' as siren; // Web Audio siren on web, no-op stub elsewhere
+import 'dart:async';
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:http/http.dart' as http;
+import 'package:latlong2/latlong.dart';
+import '../../theme/app_theme.dart';
+import 'siren_stub.dart' if (dart.library.js_interop) 'siren_web.dart' as siren;
 
 // --- ENUMS (FIXED MODES & SCENARIOS) ---
-enum _ForecastMetricMode { temperature, precipitation, wind } // Tabs inside the interactive forecast card
+enum _ForecastMetricMode { temperature, precipitation, wind }
 
-enum _DemoScenario { live, normal, flood } // Data source chips at the top of M1
+enum _DemoScenario { live, normal, flood }
 
 // --- DATA MODELS ---
 class _HourlyForecastItem {
-  final int hour24; // 0-23 hour value from Open-Meteo
-  final String timeLabel; // "Now" or formatted 12-hour label ("8 PM")
-  final String dayTag; // "Live", "Today", "Tmrw", or weekday name
-  final int tempC; // Hourly temperature in Celsius
-  final double precipMm; // Hourly rainfall in millimeters
-  final int precipProb; // Hourly rain probability (0-100%)
-  final double windKmh; // Hourly wind speed in km/h
-  final int weatherCode; // WMO weather condition code
-  final bool isCurrentHour; // Highlights the active live hour pill
+  final int hour24;
+  final String timeLabel;
+  final String dayTag;
+  final int tempC;
+  final double precipMm;
+  final int precipProb;
+  final double windKmh;
+  final int weatherCode;
+  final bool isCurrentHour;
 
   const _HourlyForecastItem({
     required this.hour24,
@@ -40,15 +40,15 @@ class _HourlyForecastItem {
 }
 
 class _DailyForecastItem {
-  final String dayLabel; // "Today" or weekday name
-  final bool isToday; // Enables tap-to-collapse on the hourly strip
-  final int minTempC; // Daily low temperature (°C)
-  final int maxTempC; // Daily high temperature (°C)
-  final double totalPrecipMm; // 24-hour rainfall total (mm)
-  final int rainChance; // Peak daily rain probability (%)
-  final int minWindKmh; // Lowest hourly wind speed for that day
-  final int maxWindKmh; // Highest hourly wind speed for that day
-  final int weatherCode; // WMO code for the daily weather icon
+  final String dayLabel;
+  final bool isToday;
+  final int minTempC;
+  final int maxTempC;
+  final double totalPrecipMm;
+  final int rainChance;
+  final int minWindKmh;
+  final int maxWindKmh;
+  final int weatherCode;
 
   const _DailyForecastItem({
     required this.dayLabel,
@@ -72,65 +72,65 @@ class M1DashboardScreen extends StatefulWidget {
 }
 
 class _M1DashboardScreenState extends State<M1DashboardScreen> {
-  final MapController _mapController = MapController(); // Controls camera centering and zoom
-  final ScrollController _hourlyScrollController = ScrollController(); // Auto-scrolls to the "Now" pill
+  final MapController _mapController = MapController();
+  final ScrollController _hourlyScrollController = ScrollController();
 
-  bool _isLoading = true; // Shows spinner on refresh button while fetching
-  bool _showAlertBanner = true; // Toggled by the banner 'X' close button
-  String? _statusNote; // Optional GPS fallback, demo mode, or API error line
+  bool _isLoading = true;
+  bool _showAlertBanner = true;
+  String? _statusNote;
 
   // Alert escalation state: 0 = normal (<=50%), 1 = level warning (>50% to <80%), 2 = red alert (>=80%)
-  int _lastAlertTier = 0; // Prevents duplicate pop-ups/sirens on unchanged tiers
-  bool _isDialogOpen = false; // Guards against stacking multiple AlertDialogs
-  Timer? _sirenTimer; // Counts down the 10-second siren duration
-  bool _sirenPlaying = false; // Toggles STOP SIREN controls in banner & dialog
+  int _lastAlertTier = 0;
+  bool _isDialogOpen = false;
+  Timer? _sirenTimer;
+  bool _sirenPlaying = false;
 
-  _ForecastMetricMode _metricMode = _ForecastMetricMode.temperature; // Active forecast tab
-  _DemoScenario _demoScenario = _DemoScenario.live; // Active data mode chip
-  bool _expandTodayHourly = true; // Expands/collapses the hourly timeline strip
+  _ForecastMetricMode _metricMode = _ForecastMetricMode.temperature;
+  _DemoScenario _demoScenario = _DemoScenario.live;
+  bool _expandTodayHourly = true;
 
-  LatLng _currentLatLng = const LatLng(3.1167, 101.8167); // Default Hulu Langat fallback coordinates
-  String _locationLabel = 'Detecting device location...'; // Header location string
-  String _shortAreaName = 'Hulu Langat'; // Hero card area heading
+  LatLng _currentLatLng = const LatLng(3.1167, 101.8167);
+  String _locationLabel = 'Detecting device location...';
+  String _shortAreaName = 'Hulu Langat';
 
-  double _temperatureC = 0.0; // Current air temperature (°C)
-  double _feelsLikeC = 0.0; // Apparent temperature (°C)
-  int _humidityPct = 0; // Relative humidity (%)
-  double _uvIndex = 0.0; // Current UV Index
-  double _precipitationMm = 0.0; // Current rainfall (mm)
-  double _windKmh = 0.0; // Current wind speed (km/h)
-  int _currentWeatherCode = 3; // WMO weather code
-  int _todayHighC = 33; // Today's high (°C)
-  int _todayLowC = 24; // Today's low (°C)
-  int _tomorrowRainChance = 0; // Tomorrow's peak rain probability (%)
+  double _temperatureC = 0.0;
+  double _feelsLikeC = 0.0;
+  int _humidityPct = 0;
+  double _uvIndex = 0.0;
+  double _precipitationMm = 0.0;
+  double _windKmh = 0.0;
+  int _currentWeatherCode = 3;
+  int _todayHighC = 33;
+  int _todayLowC = 24;
+  int _tomorrowRainChance = 0;
 
-  List<_HourlyForecastItem> _timelineHours = []; // Scrollable hourly items
-  int _selectedTimelineIndex = -1; // -1 = live/current slot; >=0 = manually tapped hour
-  int _nowTimelineIndex = 0; // Index of the "Now" slot for auto-scroll
+  List<_HourlyForecastItem> _timelineHours = [];
+  int _selectedTimelineIndex = -1;
+  int _nowTimelineIndex = 0;
 
-  List<double> _hourlyRainBars = [0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15]; // Normalized telemetry bars
-  List<_DailyForecastItem> _dailyRows = []; // 6-day forecast summary rows
+  List<double> _hourlyRainBars = [0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15];
+  List<_DailyForecastItem> _dailyRows = [];
 
   @override
   void initState() {
     super.initState();
-    _loadLiveLocationAndWeather(); // Initial GPS + weather load on mount
+    _loadLiveLocationAndWeather();
   }
 
   @override
   void dispose() {
-    _stopSiren(); // Stops audio and cancels timer when leaving the screen
-    _hourlyScrollController.dispose(); // Releases scroll controller resources
+    _stopSiren();
+    _hourlyScrollController.dispose();
     super.dispose();
   }
 
   void _startSirenFor10Seconds() {
-    _stopSiren(); // Reset any active siren before starting a new 10s cycle
-    siren.startWebSiren(); // Trigger browser AudioContext siren
+    _stopSiren();
+    siren.startWebSiren();
     if (mounted) {
       setState(() => _sirenPlaying = true);
     }
-    _sirenTimer = Timer(const Duration(seconds: 10), _stopSiren); // Auto-stop after 10s
+    _sirenTimer = Timer(const Duration(seconds: 10), _stopSiren);
   }
 
   void _stopSiren() {
@@ -147,7 +147,7 @@ class _M1DashboardScreenState extends State<M1DashboardScreen> {
     final riskPct = _calculatedRisk * 100;
     final nextTier = riskPct >= 80 ? 2 : (riskPct > 50 ? 1 : 0);
 
-    if (nextTier == _lastAlertTier) return; // Only fire when crossing tiers
+    if (nextTier == _lastAlertTier) return;
     _lastAlertTier = nextTier;
 
     if (nextTier == 0) {
@@ -156,7 +156,7 @@ class _M1DashboardScreenState extends State<M1DashboardScreen> {
     }
 
     if (nextTier == 2) {
-      _startSirenFor10Seconds(); // >=80%: 10-second siren + red pop-up
+      _startSirenFor10Seconds();
       _showAlertPopup(
         title: 'RED ALERT (${riskPct.round()}%)',
         message:
@@ -164,7 +164,7 @@ class _M1DashboardScreenState extends State<M1DashboardScreen> {
         isRedAlert: true,
       );
     } else {
-      _stopSiren(); // >50% to <80%: warning pop-up without siren
+      _stopSiren();
       _showAlertPopup(
         title: 'LEVEL WARNING (${riskPct.round()}%)',
         message:
@@ -186,7 +186,7 @@ class _M1DashboardScreenState extends State<M1DashboardScreen> {
 
     showDialog<void>(
       context: context,
-      barrierDismissible: !isRedAlert, // Red alerts require explicit acknowledgment
+      barrierDismissible: !isRedAlert,
       builder: (dialogContext) {
         return AlertDialog(
           shape:
@@ -215,7 +215,7 @@ class _M1DashboardScreenState extends State<M1DashboardScreen> {
             if (isRedAlert && _sirenPlaying)
               TextButton.icon(
                 onPressed: () {
-                  _stopSiren(); // Silence siren early
+                  _stopSiren();
                   Navigator.of(dialogContext).pop();
                 },
                 icon: const Icon(Icons.volume_off_rounded, size: 18),
@@ -462,7 +462,6 @@ class _M1DashboardScreenState extends State<M1DashboardScreen> {
     double lon = _currentLatLng.longitude;
     String? locationNote;
 
-    // 1. GPS location & permission check
     try {
       bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
       if (!serviceEnabled) {
@@ -492,7 +491,6 @@ class _M1DashboardScreenState extends State<M1DashboardScreen> {
       locationNote = 'Could not lock GPS — using fallback coordinates.';
     }
 
-    // 2. Reverse geocoding via Nominatim
     try {
       final geoUri = Uri.parse(
         'https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=$lat&lon=$lon',
@@ -525,7 +523,6 @@ class _M1DashboardScreenState extends State<M1DashboardScreen> {
           'GPS (${lat.toStringAsFixed(4)}, ${lon.toStringAsFixed(4)})';
     }
 
-    // 3. Weather fetch via Open-Meteo with fallback baseline on errors
     bool loadedWeather = false;
     try {
       final weatherUri = Uri.parse(
@@ -731,8 +728,8 @@ class _M1DashboardScreenState extends State<M1DashboardScreen> {
       } else {
         _applyFallbackTelemetry('Weather API HTTP ${weatherRes.statusCode}');
       }
-    } catch (e) {
-      _applyFallbackTelemetry('Weather fetch failed ($e)');
+    } catch (_) {
+      _applyFallbackTelemetry('Live weather temporarily unavailable');
     }
 
     if (!mounted) return;
@@ -954,7 +951,6 @@ class _M1DashboardScreenState extends State<M1DashboardScreen> {
       child: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          // Header: GPS icon, location label, Refresh button, LIVE GPS / DEMO badge
           Row(
             children: [
               const Icon(Icons.my_location_rounded,
@@ -999,7 +995,6 @@ class _M1DashboardScreenState extends State<M1DashboardScreen> {
             ],
           ),
           const SizedBox(height: 8),
-          // Demo scenario chips: Live GPS, Normal, Flood / Rain
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             child: Row(
@@ -1032,7 +1027,6 @@ class _M1DashboardScreenState extends State<M1DashboardScreen> {
             ),
           ],
           const SizedBox(height: 12),
-          // Alert banner with STOP SIREN (while active) and close (X) button
           if (_showAlertBanner) ...[
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -1098,7 +1092,6 @@ class _M1DashboardScreenState extends State<M1DashboardScreen> {
             ),
             const SizedBox(height: 14),
           ],
-          // Circular Risk Gauge
           Card(
             child: Padding(
               padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
@@ -1164,7 +1157,6 @@ class _M1DashboardScreenState extends State<M1DashboardScreen> {
             ),
           ),
           const SizedBox(height: 14),
-          // Live OpenStreetMap card with recenter FAB
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
@@ -1258,7 +1250,6 @@ class _M1DashboardScreenState extends State<M1DashboardScreen> {
             ),
           ),
           const SizedBox(height: 16),
-          // Forecast header + "Back to Now" pill when inspecting a specific hour
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
@@ -1303,7 +1294,6 @@ class _M1DashboardScreenState extends State<M1DashboardScreen> {
             ],
           ),
           const SizedBox(height: 8),
-          // Hero weather card
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
@@ -1363,7 +1353,6 @@ class _M1DashboardScreenState extends State<M1DashboardScreen> {
             ),
           ),
           const SizedBox(height: 10),
-          // Interactive forecast card (mode pills + hourly strip + 6-day rows)
           Card(
             clipBehavior: Clip.antiAlias,
             child: Padding(
@@ -1795,7 +1784,6 @@ class _M1DashboardScreenState extends State<M1DashboardScreen> {
             ),
           ),
           const SizedBox(height: 10),
-          // 2x2 metric tiles: Feels Like, Humidity, UV Index, Wind Speed
           LayoutBuilder(
             builder: (context, constraints) {
               final tileWidth = (constraints.maxWidth - 10) / 2;
@@ -1848,7 +1836,6 @@ class _M1DashboardScreenState extends State<M1DashboardScreen> {
             },
           ),
           const SizedBox(height: 16),
-          // Live meteorological telemetry cards
           Text(
             'Live Meteorological Telemetry',
             style: Theme.of(context).textTheme.titleSmall?.copyWith(
@@ -1969,7 +1956,6 @@ class _M1DashboardScreenState extends State<M1DashboardScreen> {
             ],
           ),
           const SizedBox(height: 12),
-          // Immediate actions guidance card
           Card(
             child: Padding(
               padding: const EdgeInsets.all(14),
