@@ -33,7 +33,7 @@ class _AppShellState extends State<AppShell> {
     'ClimaGuard • SDG 13',
     'Flood-Safe Routes',
     '72-Hr Readiness',
-    'Shelters & Admin',
+    'Shelters & Frontliner',
   ];
 
   @override
