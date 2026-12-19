@@ -79,6 +79,7 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
   String _statusName(String status) {
     if (status == 'Open') return _t('Open', 'Dibuka');
     if (status == 'Full') return _t('Full', 'Penuh');
+    if (status == 'Limited') return _t('Limited', 'Terhad');
     return status;
   }
 

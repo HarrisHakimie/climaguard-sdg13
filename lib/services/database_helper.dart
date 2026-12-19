@@ -8,6 +8,12 @@ class DatabaseHelper {
   static final DatabaseHelper instance = DatabaseHelper._init();
   static Database? _database;
 
+  // Version 2: shelter CRUD, shelter data aligned with M4 (4 shelters),
+  // and GPS coordinates (latitude, longitude) for each shelter.
+  // Raise this number whenever the schema or sample data changes, and add a
+  // step to _upgradeDB so existing phones keep their data.
+  static const int _dbVersion = 2;
+
   DatabaseHelper._init();
 
   Future<Database> get database async {
@@ -22,16 +28,17 @@ class DatabaseHelper {
 
     return await openDatabase(
       path,
-      version: 1,
+      version: _dbVersion,
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
       },
       onCreate: _createDB,
+      onUpgrade: _upgradeDB,
     );
   }
 
   Future<void> _createDB(Database db, int version) async {
-    // 1. Jadual Pusat Pemindahan (Shelters)
+    // 1. Evacuation centres (shelters)
     await db.execute('''
       CREATE TABLE shelters (
         shelter_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -40,11 +47,13 @@ class DatabaseHelper {
         capacity INTEGER NOT NULL,
         occupied INTEGER NOT NULL,
         contact_phone TEXT NOT NULL,
-        status TEXT NOT NULL
+        status TEXT NOT NULL,
+        latitude REAL,
+        longitude REAL
       )
     ''');
 
-    // 2. Jadual Rekod Kesiapsiagaan Pengguna (Readiness Logs - FK ke shelters)
+    // 2. User readiness records (readiness_logs, FK to shelters)
     await db.execute('''
       CREATE TABLE readiness_logs (
         log_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -63,7 +72,7 @@ class DatabaseHelper {
       )
     ''');
 
-    // 3. Jadual Amaran Cuaca (Alerts)
+    // 3. Weather alerts
     await db.execute('''
       CREATE TABLE alerts (
         alert_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -76,7 +85,7 @@ class DatabaseHelper {
       )
     ''');
 
-    // 4. Jadual Pengguna Admin (Admin Users)
+    // 4. Admin users
     await db.execute('''
       CREATE TABLE admin_users (
         admin_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -89,31 +98,118 @@ class DatabaseHelper {
     await _seedInitialData(db);
   }
 
+  // Moves existing phones from an older database version to the newest one
+  // without deleting any user records.
+  Future<void> _upgradeDB(Database db, int oldVersion, int newVersion) async {
+    if (oldVersion < 2) {
+      // New columns for GPS coordinates (empty on old rows until updated below).
+      await db.execute('ALTER TABLE shelters ADD COLUMN latitude REAL');
+      await db.execute('ALTER TABLE shelters ADD COLUMN longitude REAL');
+
+      // The first three sample shelters become the new sample shelters.
+      // A row is only changed if it still has its original sample name,
+      // so nothing an admin edited is overwritten.
+      const oldNames = [
+        'Dewan Sivik MBPJ',
+        'PPS Dewan Raja Muda Musa',
+        'Dewan Serbaguna Kampung Baru',
+      ];
+      for (var i = 0; i < oldNames.length; i++) {
+        await db.update(
+          'shelters',
+          _shelterRow(_sampleShelters[i]),
+          where: 'shelter_id = ? AND name = ?',
+          whereArgs: [i + 1, oldNames[i]],
+        );
+      }
+
+      // Add any sample shelter that is not in the table yet (the 4th one).
+      for (final shelter in _sampleShelters) {
+        final row = _shelterRow(shelter);
+        await db.rawInsert('''
+          INSERT INTO shelters
+            (name, district, capacity, occupied, contact_phone, status,
+             latitude, longitude)
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?
+          WHERE NOT EXISTS (SELECT 1 FROM shelters WHERE name = ?)
+        ''', [
+          row['name'],
+          row['district'],
+          row['capacity'],
+          row['occupied'],
+          row['contact_phone'],
+          row['status'],
+          row['latitude'],
+          row['longitude'],
+          row['name'],
+        ]);
+      }
+    }
+  }
+
+  // Sample evacuation centres (same centres as the M4 screen).
+  // Occupancy numbers are only sample values for testing and screenshots.
+  static const List<Map<String, Object>> _sampleShelters = [
+    {
+      'name': 'Dewan Komuniti Ampang Jaya',
+      'district': 'Ampang Jaya, Selangor',
+      'capacity': 350,
+      'occupied': 120,
+      'contact_phone': '03-4296 8100',
+      'latitude': 3.1478,
+      'longitude': 101.7618,
+    },
+    {
+      'name': 'SK Taman Kosas Relief Hall',
+      'district': 'Ampang, Selangor',
+      'capacity': 220,
+      'occupied': 190,
+      'contact_phone': '03-4256 3120',
+      'latitude': 3.1364,
+      'longitude': 101.7732,
+    },
+    {
+      'name': 'Kompleks Sukan Pandan Indah',
+      'district': 'Pandan Indah, Selangor',
+      'capacity': 400,
+      'occupied': 0,
+      'contact_phone': '03-9200 4410',
+      'latitude': 3.1287,
+      'longitude': 101.7586,
+    },
+    {
+      'name': 'Pusat Pemindahan Keramat AU2',
+      'district': 'Setiawangsa, KL',
+      'capacity': 280,
+      'occupied': 280,
+      'contact_phone': '03-4251 9088',
+      'latitude': 3.1731,
+      'longitude': 101.7412,
+    },
+  ];
+
+  // Status rule (same as the M4 screen):
+  // Full when no space left, Limited from 85% occupied, otherwise Open.
+  static String shelterStatusFor(int capacity, int occupied) {
+    if (capacity <= 0 || occupied >= capacity) return 'Full';
+    if (occupied / capacity >= 0.85) return 'Limited';
+    return 'Open';
+  }
+
+  static Map<String, Object> _shelterRow(Map<String, Object> shelter) {
+    return {
+      ...shelter,
+      'status': shelterStatusFor(
+        shelter['capacity'] as int,
+        shelter['occupied'] as int,
+      ),
+    };
+  }
+
   Future<void> _seedInitialData(Database db) async {
-    await db.insert('shelters', {
-      'name': 'Dewan Sivik MBPJ',
-      'district': 'Petaling Jaya',
-      'capacity': 300,
-      'occupied': 145,
-      'contact_phone': '03-79563544',
-      'status': 'Open',
-    });
-    await db.insert('shelters', {
-      'name': 'PPS Dewan Raja Muda Musa',
-      'district': 'Shah Alam (Seksyen 7)',
-      'capacity': 450,
-      'occupied': 390,
-      'contact_phone': '03-55105811',
-      'status': 'Open',
-    });
-    await db.insert('shelters', {
-      'name': 'Dewan Serbaguna Kampung Baru',
-      'district': 'Kuala Lumpur',
-      'capacity': 250,
-      'occupied': 250,
-      'contact_phone': '03-26983300',
-      'status': 'Full',
-    });
+    for (final shelter in _sampleShelters) {
+      await db.insert('shelters', _shelterRow(shelter));
+    }
 
     await db.insert('alerts', {
       'title': 'Amaran Banjir Kilat Tahap Jingga',
@@ -146,10 +242,117 @@ class DatabaseHelper {
   }
 
   // ==================== CRUD: SHELTERS ====================
+
+  // READ all shelters
   Future<List<Shelter>> getAllShelters() async {
     final db = await instance.database;
     final result = await db.query('shelters', orderBy: 'shelter_id ASC');
     return result.map((map) => Shelter.fromMap(map)).toList();
+  }
+
+  // READ one shelter (null if it does not exist)
+  Future<Shelter?> getShelterById(int shelterId) async {
+    final db = await instance.database;
+    final result = await db.query(
+      'shelters',
+      where: 'shelter_id = ?',
+      whereArgs: [shelterId],
+      limit: 1,
+    );
+    if (result.isEmpty) return null;
+    return Shelter.fromMap(result.first);
+  }
+
+  // CREATE a shelter. Returns the new shelter_id.
+  // The status is worked out from capacity and occupied.
+  // Throws ArgumentError (use e.message) when the values are not valid.
+  Future<int> insertShelter(Shelter shelter) async {
+    _validateShelter(shelter);
+    final db = await instance.database;
+    final map = shelter.toMap();
+    map.remove('shelter_id');
+    map['status'] = shelterStatusFor(shelter.capacity, shelter.occupied);
+    return await db.insert('shelters', map);
+  }
+
+  // UPDATE a shelter. Returns how many rows changed (1 = success).
+  // Throws ArgumentError (use e.message) when the values are not valid.
+  Future<int> updateShelter(Shelter shelter) async {
+    if (shelter.shelterId == null) {
+      throw ArgumentError('Shelter ID is missing.');
+    }
+    _validateShelter(shelter);
+    final db = await instance.database;
+    final map = shelter.toMap();
+    map['status'] = shelterStatusFor(shelter.capacity, shelter.occupied);
+    return await db.update(
+      'shelters',
+      map,
+      where: 'shelter_id = ?',
+      whereArgs: [shelter.shelterId],
+    );
+  }
+
+  // How many readiness records use this shelter
+  Future<int> countLogsForShelter(int shelterId) async {
+    final db = await instance.database;
+    final result = await db.rawQuery(
+      'SELECT COUNT(*) AS total FROM readiness_logs WHERE shelter_id = ?',
+      [shelterId],
+    );
+    return Sqflite.firstIntValue(result) ?? 0;
+  }
+
+  // DELETE a shelter.
+  // Returns false (and deletes nothing) when readiness records still use
+  // this shelter. Ask the admin to confirm, then call again with
+  // deleteLogsToo: true to delete the shelter AND those records.
+  Future<bool> deleteShelter(int shelterId,
+      {bool deleteLogsToo = false}) async {
+    final db = await instance.database;
+    final logCount = await countLogsForShelter(shelterId);
+    if (logCount > 0 && !deleteLogsToo) return false;
+
+    var deleted = 0;
+    await db.transaction((txn) async {
+      await txn.delete(
+        'readiness_logs',
+        where: 'shelter_id = ?',
+        whereArgs: [shelterId],
+      );
+      deleted = await txn.delete(
+        'shelters',
+        where: 'shelter_id = ?',
+        whereArgs: [shelterId],
+      );
+    });
+    return deleted > 0;
+  }
+
+  void _validateShelter(Shelter shelter) {
+    if (shelter.name.trim().isEmpty) {
+      throw ArgumentError('Shelter name cannot be empty.');
+    }
+    if (shelter.district.trim().isEmpty) {
+      throw ArgumentError('District cannot be empty.');
+    }
+    if (shelter.contactPhone.trim().isEmpty) {
+      throw ArgumentError('Contact phone cannot be empty.');
+    }
+    final lat = shelter.latitude;
+    final lng = shelter.longitude;
+    if (lat != null && (lat < -90 || lat > 90)) {
+      throw ArgumentError('Latitude must be between -90 and 90.');
+    }
+    if (lng != null && (lng < -180 || lng > 180)) {
+      throw ArgumentError('Longitude must be between -180 and 180.');
+    }
+    if (shelter.capacity < 1) {
+      throw ArgumentError('Capacity must be at least 1.');
+    }
+    if (shelter.occupied < 0 || shelter.occupied > shelter.capacity) {
+      throw ArgumentError('Occupied must be between 0 and the capacity.');
+    }
   }
 
   // ==================== CRUD: READINESS LOGS ====================
@@ -205,3 +408,4 @@ class DatabaseHelper {
     return res.isNotEmpty;
   }
 }
+// END OF FILE
