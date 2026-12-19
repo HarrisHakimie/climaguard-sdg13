@@ -4,6 +4,7 @@ import '../screens/m2_routes/m2_routes_screen.dart';
 import '../screens/m3_readiness/m3_readiness_screen.dart';
 import '../screens/m4_shelters_admin/m4_shelters_admin_screen.dart';
 import '../theme/app_theme.dart';
+import '../screens/admin/admin_gate.dart';
 
 class AppShell extends StatefulWidget {
   final ThemeMode themeMode;
@@ -49,6 +50,13 @@ class _AppShellState extends State<AppShell> {
           style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 18),
         ),
         actions: [
+          IconButton(
+            tooltip: 'Admin',
+            icon: const Icon(Icons.admin_panel_settings_rounded),
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute(builder: (_) => const AdminGate()),
+            ),
+          ),
           IconButton(
             tooltip: isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode',
             icon: Icon(isDark ? Icons.light_mode : Icons.dark_mode),
