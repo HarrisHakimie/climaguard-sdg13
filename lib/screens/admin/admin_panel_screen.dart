@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../../models/readiness_log_model.dart';
 import '../../models/shelter_model.dart';
 import '../../services/database_helper.dart';
+import '../../services/data_signal.dart';
 import '../../theme/app_theme.dart';
 import 'admin_edit_sheet.dart';
 
@@ -110,6 +111,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
 
     try {
       await DatabaseHelper.instance.updateReadinessLog(updated);
+      notifyDataChanged();
     } catch (_) {
       if (!mounted) return;
       _showMessage('Error: The record could not be updated. Please try again.',
@@ -151,6 +153,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
 
     try {
       await DatabaseHelper.instance.deleteReadinessLog(log.logId!);
+      notifyDataChanged();
     } catch (_) {
       if (!mounted) return;
       _showMessage('Error: The record could not be deleted. Please try again.',

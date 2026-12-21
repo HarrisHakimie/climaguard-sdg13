@@ -4,6 +4,7 @@ import 'readiness_extras.dart';
 import '../../models/readiness_log_model.dart';
 import '../../models/shelter_model.dart';
 import '../../services/database_helper.dart';
+import '../../services/data_signal.dart';
 import '../../theme/app_theme.dart';
 
 // Saved language choice
@@ -103,6 +104,7 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
   @override
   void initState() {
     super.initState();
+    appDataChanged.addListener(_onDataChanged);
     _loadData();
   }
 
@@ -112,7 +114,12 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
     _householdController.dispose();
     _searchController.dispose();
     _scrollController.dispose();
+    appDataChanged.removeListener(_onDataChanged);
     super.dispose();
+  }
+
+  void _onDataChanged() {
+    if (mounted) _loadData();
   }
 
   Future<void> _loadData() async {
