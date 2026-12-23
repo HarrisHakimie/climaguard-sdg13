@@ -1,4 +1,8 @@
-﻿class ReadinessLog {
+import 'registration_details.dart';
+
+// One registration: who registered, their household, their checklist
+// and the readiness score. One row in the table readiness_logs.
+class ReadinessLog {
   final int? logId;
   final String userName;
   final int householdSize;
@@ -12,6 +16,8 @@
   final int shelterId;
   final String? shelterName;
   final String updatedAt;
+  // Age, gender, role, phone, medical details, emergency contact (database v3)
+  final RegistrationDetails details;
 
   ReadinessLog({
     this.logId,
@@ -27,6 +33,7 @@
     required this.shelterId,
     this.shelterName,
     required this.updatedAt,
+    this.details = const RegistrationDetails(),
   });
 
   Map<String, dynamic> toMap() {
@@ -43,6 +50,7 @@
       'risk_tier': riskTier,
       'shelter_id': shelterId,
       'updated_at': updatedAt,
+      ...details.toMap(),
     };
   }
 
@@ -61,6 +69,8 @@
       shelterId: map['shelter_id'] as int,
       shelterName: map['shelter_name'] as String?,
       updatedAt: map['updated_at'] as String,
+      details: RegistrationDetails.fromMap(map),
     );
   }
 }
+// END OF FILE

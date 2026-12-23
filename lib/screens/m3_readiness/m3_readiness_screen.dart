@@ -3,9 +3,12 @@ import 'language_store.dart';
 import 'readiness_extras.dart';
 import '../../models/readiness_log_model.dart';
 import '../../models/shelter_model.dart';
-import '../../services/database_helper.dart';
 import '../../services/data_signal.dart';
+import '../../services/database_helper.dart';
+import '../../services/readiness_calculator.dart';
+import '../../services/registration_rules.dart';
 import '../../theme/app_theme.dart';
+import '../../widgets/registration_fields.dart';
 
 // Saved language choice
 const String _languageKey = 'm3_is_malay';
@@ -31,6 +34,8 @@ Color _tierColor(String tier) {
   }
 }
 
+// User page: register a household, answer the readiness checklist and see
+// the score. Viewing, editing and deleting records is done by the admin.
 class M3ReadinessScreen extends StatefulWidget {
   const M3ReadinessScreen({super.key});
 
@@ -41,8 +46,8 @@ class M3ReadinessScreen extends StatefulWidget {
 class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
   final _nameController = TextEditingController();
   final _householdController = TextEditingController(text: '4');
-  final _searchController = TextEditingController();
   final _scrollController = ScrollController();
+  final _form = RegistrationForm();
 
   bool _water = false;
   bool _food = false;
@@ -51,15 +56,12 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
   bool _docs = false;
 
   List<Shelter> _shelters = [];
-  List<ReadinessLog> _logs = [];
   int? _selectedShelterId;
-  int? _editingId;
-  int? _resultId;
   ReadinessLog? _result;
-  String _filter = 'All';
   String? _message;
   bool _isError = false;
   bool _isLoading = true;
+  bool _isSaving = false;
   bool _isMalay = false;
 
   String _t(String english, String malay) => _isMalay ? malay : english;
@@ -84,6 +86,20 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
     return status;
   }
 
+  Shelter? get _selectedShelter {
+    for (final shelter in _shelters) {
+      if (shelter.shelterId == _selectedShelterId) return shelter;
+    }
+    return null;
+  }
+
+  String _shelterName(int shelterId) {
+    for (final shelter in _shelters) {
+      if (shelter.shelterId == shelterId) return shelter.name;
+    }
+    return '-';
+  }
+
   List<String> _missingItems(ReadinessLog log) {
     final water = _waterNeeded(log.householdSize);
     final meals = _mealsNeeded(log.householdSize);
@@ -97,7 +113,8 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
         _t('Power bank, flashlight and whistle',
             'Powerbank, lampu suluh dan wisel'),
       if (!log.docsChecked)
-        _t('Original documents in a waterproof bag', 'Dokumen asli dalam beg kalis air'),
+        _t('Original documents in a waterproof bag',
+            'Dokumen asli dalam beg kalis air'),
     ];
   }
 
@@ -112,8 +129,8 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
   void dispose() {
     _nameController.dispose();
     _householdController.dispose();
-    _searchController.dispose();
     _scrollController.dispose();
+    _form.dispose();
     appDataChanged.removeListener(_onDataChanged);
     super.dispose();
   }
@@ -125,12 +142,10 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
   Future<void> _loadData() async {
     final prefs = await LanguageStore.getInstance();
     final shelters = await DatabaseHelper.instance.getAllShelters();
-    final logs = await DatabaseHelper.instance.getAllReadinessLogs();
     if (!mounted) return;
     setState(() {
       _isMalay = prefs.getBool(_languageKey) ?? false;
       _shelters = shelters;
-      _logs = logs;
       if (_shelters.isNotEmpty) {
         _selectedShelterId ??= _shelters.first.shelterId;
       }
@@ -168,32 +183,57 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
     setState(() {
       _nameController.clear();
       _householdController.text = '4';
+      _form.clear();
       _water = false;
       _food = false;
       _firstAid = false;
       _powerbank = false;
       _docs = false;
-      _editingId = null;
     });
   }
 
-  // CREATE and UPDATE
+  void _scrollToTop() {
+    if (_scrollController.hasClients) {
+      _scrollController.animateTo(
+        0,
+        duration: const Duration(milliseconds: 400),
+        curve: Curves.easeOut,
+      );
+    }
+  }
+
+  // CREATE: register the household and calculate the readiness score
   Future<void> _submit() async {
+    if (_isSaving) return;
     FocusScope.of(context).unfocus();
     final name = _nameController.text.trim();
     final household = int.tryParse(_householdController.text.trim());
 
     if (name.isEmpty) {
       _showMessage(
-          _t('Error: Please enter the head of household name.',
-              'Ralat: Sila masukkan nama ketua isi rumah.'),
+          _t('Error: Please enter your full name.',
+              'Ralat: Sila masukkan nama penuh anda.'),
           isError: true);
       return;
     }
-    if (household == null || household < 1 || household > 30) {
+    if (name.length > RegistrationRules.maxNameLength) {
       _showMessage(
-          _t('Error: Household size must be between 1 and 30.',
-              'Ralat: Isi rumah mestilah antara 1 hingga 30 orang.'),
+          _t('Error: Name must be at most ${RegistrationRules.maxNameLength} characters.',
+              'Ralat: Nama paling banyak ${RegistrationRules.maxNameLength} aksara.'),
+          isError: true);
+      return;
+    }
+    final formError = _form.validate(isMalay: _isMalay);
+    if (formError != null) {
+      _showMessage(formError, isError: true);
+      return;
+    }
+    if (household == null ||
+        household < RegistrationRules.minHousehold ||
+        household > RegistrationRules.maxHousehold) {
+      _showMessage(
+          _t('Error: Household size must be between ${RegistrationRules.minHousehold} and ${RegistrationRules.maxHousehold}.',
+              'Ralat: Isi rumah mestilah antara ${RegistrationRules.minHousehold} hingga ${RegistrationRules.maxHousehold} orang.'),
           isError: true);
       return;
     }
@@ -205,22 +245,37 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
       return;
     }
 
-    // Score: 20% per item, minus 10% if household > 4 without water/food
-    final checked = [_water, _food, _firstAid, _powerbank, _docs]
-        .where((item) => item)
-        .length;
-    double score = checked * 20.0;
-    if (household > 4 && (!_water || !_food)) {
-      score = (score - 10).clamp(0.0, 100.0).toDouble();
+    // Read the centre again so the space check uses the newest numbers
+    final shelter =
+        await DatabaseHelper.instance.getShelterById(_selectedShelterId!);
+    if (!mounted) return;
+    if (shelter == null) {
+      _showMessage(
+          _t('Error: This evacuation centre no longer exists. Please choose another.',
+              'Ralat: PPS ini sudah tiada. Sila pilih PPS lain.'),
+          isError: true);
+      await _loadData();
+      return;
     }
-    final tier = score >= 80
-        ? 'Ready'
-        : score >= 40
-            ? 'Moderate'
-            : 'Critical';
+    if (household > shelter.spacesLeft) {
+      _showMessage(
+          _t('Error: "${shelter.name}" has only ${shelter.spacesLeft} spaces left for $household people. Please choose another centre.',
+              'Ralat: "${shelter.name}" hanya ada ${shelter.spacesLeft} ruang kosong untuk $household orang. Sila pilih PPS lain.'),
+          isError: true);
+      await _loadData();
+      return;
+    }
+
+    final score = ReadinessCalculator.score(
+      water: _water,
+      food: _food,
+      firstAid: _firstAid,
+      powerbank: _powerbank,
+      docs: _docs,
+      householdSize: household,
+    );
 
     final log = ReadinessLog(
-      logId: _editingId,
       userName: name,
       householdSize: household,
       waterChecked: _water,
@@ -229,91 +284,41 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
       powerbankChecked: _powerbank,
       docsChecked: _docs,
       readinessScore: score,
-      riskTier: tier,
+      riskTier: ReadinessCalculator.tierFor(score),
       shelterId: _selectedShelterId!,
       updatedAt: DateTime.now().toString().substring(0, 16),
+      details: _form.toDetails(),
     );
 
-    final isUpdate = _editingId != null;
-    int savedId;
-    if (isUpdate) {
-      savedId = _editingId!;
-      await DatabaseHelper.instance.updateReadinessLog(log);
-    } else {
-      savedId = await DatabaseHelper.instance.insertReadinessLog(log);
+    setState(() => _isSaving = true);
+    try {
+      await DatabaseHelper.instance.insertReadinessLog(log);
+    } on ArgumentError catch (e) {
+      if (!mounted) return;
+      setState(() => _isSaving = false);
+      _showMessage('${_t('Error', 'Ralat')}: ${e.message}', isError: true);
+      return;
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _isSaving = false);
+      _showMessage(
+          _t('Error: The record could not be saved. Please try again.',
+              'Ralat: Rekod tidak dapat disimpan. Sila cuba lagi.'),
+          isError: true);
+      return;
     }
-    await _loadData();
     if (!mounted) return;
 
     setState(() {
       _result = log;
-      _resultId = savedId;
+      _isSaving = false;
     });
     _resetForm();
-    _showMessage(isUpdate
-        ? _t('Success! Record for "$name" has been updated.',
-            'Berjaya! Rekod "$name" telah dikemas kini.')
-        : _t('Success! Record for "$name" has been saved.',
-            'Berjaya! Rekod "$name" telah disimpan.'));
-  }
-
-  void _startEdit(ReadinessLog log) {
-    setState(() {
-      _editingId = log.logId;
-      _nameController.text = log.userName;
-      _householdController.text = '${log.householdSize}';
-      _selectedShelterId = log.shelterId;
-      _water = log.waterChecked;
-      _food = log.foodChecked;
-      _firstAid = log.firstAidChecked;
-      _powerbank = log.powerbankChecked;
-      _docs = log.docsChecked;
-      _message = null;
-    });
-    if (_scrollController.hasClients) {
-      _scrollController.animateTo(
-        0,
-        duration: const Duration(milliseconds: 400),
-        curve: Curves.easeOut,
-      );
-    }
-  }
-
-  // DELETE
-  Future<void> _confirmDelete(ReadinessLog log) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text(_t('Delete record?', 'Padam rekod?')),
-        content: Text(_t(
-            'The record for "${log.userName}" will be permanently deleted.',
-            'Rekod "${log.userName}" akan dipadam terus.')),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: Text(_t('Cancel', 'Batal')),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: ClimaColors.coralAlert,
-              foregroundColor: Colors.white,
-            ),
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: Text(_t('Delete', 'Padam')),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true) return;
-
-    await DatabaseHelper.instance.deleteReadinessLog(log.logId!);
-    await _loadData();
-    if (!mounted) return;
-
-    if (_editingId == log.logId) _resetForm();
-    if (_resultId == log.logId) setState(() => _result = null);
-    _showMessage(_t('Record for "${log.userName}" has been deleted.',
-        'Rekod "${log.userName}" telah dipadam.'));
+    // Tells the Readiness extras, the Shelters tab and this screen to reload
+    notifyDataChanged();
+    _showMessage(_t('Success! Registration for "$name" has been saved.',
+        'Berjaya! Pendaftaran "$name" telah disimpan.'));
+    _scrollToTop();
   }
 
   @override
@@ -332,14 +337,13 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
           _buildBanner(),
           const SizedBox(height: 12),
         ],
-        _buildForm(),
-        const SizedBox(height: 12),
         if (_result != null) ...[
           _buildResult(_result!),
           const SizedBox(height: 12),
         ],
-        ReadinessExtras(isMalay: _isMalay, shelterId: _selectedShelterId, logs: _logs),
-        ..._buildHistory(),
+        _buildForm(),
+        const SizedBox(height: 12),
+        ReadinessExtras(isMalay: _isMalay, shelterId: _selectedShelterId),
       ],
     );
   }
@@ -383,10 +387,14 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
   Widget _buildForm() {
     final textTheme = Theme.of(context).textTheme;
     final people = int.tryParse(_householdController.text.trim()) ?? 0;
-    final validPeople = people >= 1 && people <= 30;
-    final selectedIsFull = _shelters.any(
-      (s) => s.shelterId == _selectedShelterId && s.status == 'Full',
-    );
+    final validPeople = people >= RegistrationRules.minHousehold &&
+        people <= RegistrationRules.maxHousehold;
+    final selected = _selectedShelter;
+    final selectedIsFull = selected != null && selected.spacesLeft == 0;
+    final tooBig = selected != null &&
+        !selectedIsFull &&
+        validPeople &&
+        people > selected.spacesLeft;
 
     return Card(
       child: Padding(
@@ -395,30 +403,40 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              _editingId == null
-                  ? _t('72-Hour Readiness Check',
-                      'Penilaian Kesiapsiagaan 72 Jam')
-                  : _t('Update Record', 'Kemas Kini Rekod'),
+              _t('Registration & 72-Hour Readiness Check',
+                  'Pendaftaran & Penilaian Kesiapsiagaan 72 Jam'),
               style:
                   textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold),
             ),
-            const SizedBox(height: 12),
+            FormSectionTitle(
+              text: _t('About you', 'Tentang anda'),
+              icon: Icons.person_outline,
+            ),
             TextField(
               controller: _nameController,
               decoration: InputDecoration(
-                labelText:
-                    _t('Head of Household Name', 'Nama Ketua Keluarga'),
+                labelText: _t('Full name', 'Nama penuh'),
                 prefixIcon: const Icon(Icons.person_outline),
                 border: const OutlineInputBorder(),
               ),
             ),
             const SizedBox(height: 12),
+            RegistrationPersonFields(
+              form: _form,
+              isMalay: _isMalay,
+              onChanged: () => setState(() {}),
+            ),
+            FormSectionTitle(
+              text: _t('Household', 'Isi rumah'),
+              icon: Icons.groups_outlined,
+            ),
             TextField(
               controller: _householdController,
               keyboardType: TextInputType.number,
               onChanged: (_) => setState(() {}),
               decoration: InputDecoration(
-                labelText: _t('Household Size', 'Bilangan Ahli Isi Rumah'),
+                labelText: _t('Household Size (people)',
+                    'Bilangan Ahli Isi Rumah (orang)'),
                 prefixIcon: const Icon(Icons.groups_outlined),
                 border: const OutlineInputBorder(),
               ),
@@ -435,7 +453,15 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
                     textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
               ),
             ],
-            const SizedBox(height: 12),
+            RegistrationCareFields(
+              form: _form,
+              isMalay: _isMalay,
+              onChanged: () => setState(() {}),
+            ),
+            FormSectionTitle(
+              text: _t('Evacuation centre', 'Pusat pemindahan (PPS)'),
+              icon: Icons.location_city_outlined,
+            ),
             DropdownButtonFormField<int>(
               key: ValueKey('$_selectedShelterId-$_isMalay'),
               initialValue: _selectedShelterId,
@@ -456,6 +482,16 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
               }).toList(),
               onChanged: (value) => setState(() => _selectedShelterId = value),
             ),
+            if (selected != null) ...[
+              const SizedBox(height: 6),
+              Text(
+                '${_t('Spaces left', 'Ruang kosong')}: '
+                '${selected.spacesLeft} / ${selected.capacity}',
+                style: textTheme.bodyMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
             if (selectedIsFull) ...[
               const SizedBox(height: 6),
               Text(
@@ -464,7 +500,18 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
                 style: const TextStyle(color: ClimaColors.coralAlert),
               ),
             ],
-            const SizedBox(height: 12),
+            if (tooBig) ...[
+              const SizedBox(height: 6),
+              Text(
+                _t('Warning: Your household ($people) is bigger than the spaces left. Please choose another centre.',
+                    'Amaran: Isi rumah anda ($people) melebihi ruang kosong. Sila pilih PPS lain.'),
+                style: const TextStyle(color: ClimaColors.coralAlert),
+              ),
+            ],
+            FormSectionTitle(
+              text: _t('Readiness checklist', 'Senarai semak kesiapsiagaan'),
+              icon: Icons.checklist_rounded,
+            ),
             _checkItem(_t('Clean drinking water', 'Air minuman bersih'),
                 _water, (v) => _water = v),
             _checkItem(_t('Non-perishable food', 'Makanan tahan lama'), _food,
@@ -479,7 +526,8 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
                 _powerbank,
                 (v) => _powerbank = v),
             _checkItem(
-                _t('Original documents in a waterproof bag', 'Dokumen asli dalam beg kalis air'),
+                _t('Original documents in a waterproof bag',
+                    'Dokumen asli dalam beg kalis air'),
                 _docs,
                 (v) => _docs = v),
             const SizedBox(height: 12),
@@ -487,11 +535,10 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
               width: double.infinity,
               height: 48,
               child: FilledButton.icon(
-                onPressed: _submit,
+                onPressed: _isSaving ? null : _submit,
                 icon: const Icon(Icons.calculate_rounded),
-                label: Text(_editingId == null
-                    ? _t('Calculate & Save', 'Kira Skor & Simpan')
-                    : _t('Recalculate & Update', 'Kira Semula & Kemas Kini')),
+                label: Text(_t('Register & Calculate Score',
+                    'Daftar & Kira Skor')),
               ),
             ),
             Center(
@@ -500,9 +547,7 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
                   _resetForm();
                   setState(() => _message = null);
                 },
-                child: Text(_editingId == null
-                    ? _t('Clear Form', 'Kosongkan Borang')
-                    : _t('Cancel Edit', 'Batal Edit')),
+                child: Text(_t('Clear Form', 'Kosongkan Borang')),
               ),
             ),
           ],
@@ -536,6 +581,12 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
               style:
                   textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold),
             ),
+            const SizedBox(height: 4),
+            Text(
+              '${_t('Registered at', 'Didaftarkan di')}: '
+              '${_shelterName(log.shelterId)}',
+              style: textTheme.bodyMedium,
+            ),
             const SizedBox(height: 12),
             LinearProgressIndicator(
               value: log.readinessScore / 100,
@@ -559,102 +610,6 @@ class _M3ReadinessScreenState extends State<M3ReadinessScreen> {
             ],
           ],
         ),
-      ),
-    );
-  }
-
-  // READ: record history with search and filter
-  List<Widget> _buildHistory() {
-    final query = _searchController.text.trim().toLowerCase();
-    final visible = _logs.where((log) {
-      final matchTier = _filter == 'All' || log.riskTier == _filter;
-      return matchTier && log.userName.toLowerCase().contains(query);
-    }).toList();
-
-    return [
-      Text(
-        '${_t('Record History', 'Sejarah Rekod')} (${visible.length})',
-        style: Theme.of(context)
-            .textTheme
-            .titleMedium
-            ?.copyWith(fontWeight: FontWeight.bold),
-      ),
-      const SizedBox(height: 8),
-      TextField(
-        controller: _searchController,
-        onChanged: (_) => setState(() {}),
-        decoration: InputDecoration(
-          labelText: _t('Search by name', 'Cari nama'),
-          prefixIcon: const Icon(Icons.search),
-          border: const OutlineInputBorder(),
-        ),
-      ),
-      const SizedBox(height: 8),
-      Wrap(
-        spacing: 8,
-        children: ['All', 'Ready', 'Moderate', 'Critical'].map((tier) {
-          return ChoiceChip(
-            label: Text(_tierName(tier)),
-            selected: _filter == tier,
-            onSelected: (_) => setState(() => _filter = tier),
-          );
-        }).toList(),
-      ),
-      const SizedBox(height: 8),
-      if (visible.isEmpty)
-        Padding(
-          padding: const EdgeInsets.all(16),
-          child: Center(
-            child: Text(_t('No records found.', 'Tiada rekod dijumpai.')),
-          ),
-        ),
-      ...visible.map(_buildLogCard),
-    ];
-  }
-
-  Widget _buildLogCard(ReadinessLog log) {
-    final color = _tierColor(log.riskTier);
-    final missing = _missingItems(log);
-
-    return Card(
-      key: ValueKey(log.logId),
-      margin: const EdgeInsets.only(bottom: 8),
-      child: ExpansionTile(
-        shape: const Border(),
-        leading: CircleAvatar(
-          backgroundColor: color.withValues(alpha: 0.15),
-          child: Text(
-            '${log.readinessScore.toInt()}%',
-            style: TextStyle(
-                fontSize: 12, fontWeight: FontWeight.bold, color: color),
-          ),
-        ),
-        title: Text(_t('${log.userName} - household of ${log.householdSize}',
-            '${log.userName} - ${log.householdSize} orang')),
-        subtitle: Text('${_tierName(log.riskTier)} | ${log.updatedAt}'),
-        childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-        expandedCrossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('${_t('Centre', 'PPS')}: ${log.shelterName ?? '-'}'),
-          Text(missing.isEmpty
-              ? _t('All items complete.', 'Semua item lengkap.')
-              : '${_t('Missing', 'Belum cukup')}: ${missing.join(', ')}'),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
-              TextButton.icon(
-                onPressed: () => _startEdit(log),
-                icon: const Icon(Icons.edit_outlined),
-                label: const Text('Edit'),
-              ),
-              TextButton.icon(
-                onPressed: () => _confirmDelete(log),
-                icon: const Icon(Icons.delete_outline),
-                label: Text(_t('Delete', 'Padam')),
-              ),
-            ],
-          ),
-        ],
       ),
     );
   }

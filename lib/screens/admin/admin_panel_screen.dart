@@ -69,6 +69,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
       final tierOk = _filter == 'All' || log.riskTier == _filter;
       final textOk = query.isEmpty ||
           log.userName.toLowerCase().contains(query) ||
+          log.details.phone.toLowerCase().contains(query) ||
           (log.shelterName ?? '').toLowerCase().contains(query);
       return tierOk && textOk;
     }).toList();
@@ -76,6 +77,17 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
 
   int _countTier(String tier) =>
       _logs.where((log) => log.riskTier == tier).length;
+
+  int get _totalPeople =>
+      _logs.fold<int>(0, (sum, log) => sum + log.householdSize);
+
+  int get _allergyCount => _logs.where((log) => log.details.hasAllergy).length;
+
+  int get _conditionCount =>
+      _logs.where((log) => log.details.hasCondition).length;
+
+  int get _specialNeedsCount =>
+      _logs.where((log) => log.details.hasSpecialNeeds).length;
 
   String get _averageScore {
     if (_logs.isEmpty) return '-';
@@ -112,6 +124,10 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
     try {
       await DatabaseHelper.instance.updateReadinessLog(updated);
       notifyDataChanged();
+    } on ArgumentError catch (e) {
+      if (!mounted) return;
+      _showMessage('Error: ${e.message}', isError: true);
+      return;
     } catch (_) {
       if (!mounted) return;
       _showMessage('Error: The record could not be updated. Please try again.',
@@ -247,15 +263,20 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
             ),
             const SizedBox(height: 4),
             Text(
-              'All readiness records submitted by users on this device.',
+              'All registrations and readiness records submitted on this device.',
               style: textTheme.bodySmall,
             ),
             const SizedBox(height: 12),
             Row(
               children: [
                 _StatTile(
-                    label: 'Total records',
+                    label: 'Records',
                     value: '${_logs.length}',
+                    color: primary),
+                const SizedBox(width: 8),
+                _StatTile(
+                    label: 'People registered',
+                    value: '$_totalPeople',
                     color: primary),
                 const SizedBox(width: 8),
                 _StatTile(
@@ -281,6 +302,25 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
                     label: 'Critical',
                     value: '${_countTier('Critical')}',
                     color: adminTierColor('Critical')),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                _StatTile(
+                    label: 'Drug allergies',
+                    value: '$_allergyCount',
+                    color: ClimaColors.coralAlert),
+                const SizedBox(width: 8),
+                _StatTile(
+                    label: 'Medical conditions',
+                    value: '$_conditionCount',
+                    color: Colors.orange.shade700),
+                const SizedBox(width: 8),
+                _StatTile(
+                    label: 'Special needs',
+                    value: '$_specialNeedsCount',
+                    color: primary),
               ],
             ),
           ],
@@ -324,7 +364,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
           controller: _searchController,
           onChanged: (_) => setState(() {}),
           decoration: InputDecoration(
-            labelText: 'Search by name or centre',
+            labelText: 'Search by name, phone or centre',
             prefixIcon: const Icon(Icons.search),
             border: const OutlineInputBorder(),
             suffixIcon: _searchController.text.isEmpty
@@ -417,6 +457,11 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
                         'Record #${log.logId} | Household of ${log.householdSize}',
                         style: textTheme.bodySmall,
                       ),
+                      if (log.details.age != 0)
+                        Text(
+                          '${log.details.householdRole} | ${log.details.gender} | ${log.details.age} yrs',
+                          style: textTheme.bodySmall,
+                        ),
                     ],
                   ),
                 ),
@@ -440,7 +485,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
             const SizedBox(height: 8),
             Text('Centre: ${log.shelterName ?? '-'}'),
             Text('Updated: ${log.updatedAt}'),
-            const SizedBox(height: 6),
+            _buildDetails(log),
             Wrap(
               spacing: 6,
               runSpacing: 0,
@@ -471,6 +516,103 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  // Registration and medical details (only the admin can see them)
+  Widget _buildDetails(ReadinessLog log) {
+    final d = log.details;
+    final isOldRecord = d.age == 0;
+    final alerts = <String>[
+      if (d.hasAllergy) 'Drug allergy',
+      if (d.hasCondition) 'Medical condition',
+      ...d.specialNeedLabels,
+    ];
+    final hasWarning = d.hasAllergy || d.hasCondition;
+
+    return ExpansionTile(
+      shape: const Border(),
+      collapsedShape: const Border(),
+      tilePadding: EdgeInsets.zero,
+      childrenPadding: const EdgeInsets.only(bottom: 8),
+      expandedCrossAxisAlignment: CrossAxisAlignment.start,
+      leading: Icon(
+        hasWarning ? Icons.warning_amber_rounded : Icons.badge_outlined,
+        color: hasWarning ? ClimaColors.coralAlert : null,
+      ),
+      title: const Text('Registration & medical details'),
+      subtitle: Text(
+        isOldRecord
+            ? 'Not recorded (old record)'
+            : alerts.isEmpty
+                ? 'No medical alerts'
+                : alerts.join(' | '),
+        style: TextStyle(
+          color: hasWarning ? ClimaColors.coralAlert : null,
+          fontWeight: hasWarning ? FontWeight.w600 : null,
+        ),
+      ),
+      children: isOldRecord
+          ? [
+              const Text(
+                'This record was made before registration details existed. '
+                'Use Edit to add them.',
+              ),
+            ]
+          : [
+              _detailRow('Age', '${d.age}'),
+              _detailRow('Gender', d.gender),
+              _detailRow('Role in household', d.householdRole),
+              _detailRow('Phone', d.phone),
+              _detailRow('Blood type', d.bloodType),
+              _detailRow(
+                'Medical conditions',
+                d.hasCondition ? d.medicalConditions : 'None',
+                valueColor: d.hasCondition ? Colors.orange.shade700 : null,
+              ),
+              _detailRow(
+                'Drug allergies',
+                d.hasAllergy ? d.drugAllergies : 'None',
+                valueColor: d.hasAllergy ? ClimaColors.coralAlert : null,
+              ),
+              _detailRow(
+                'Regular medication',
+                d.takesMedication ? d.currentMedication : 'None',
+              ),
+              _detailRow(
+                'Special diet',
+                d.specialDiet.isEmpty ? 'None' : d.specialDiet,
+              ),
+              _detailRow(
+                'Special needs',
+                d.hasSpecialNeeds ? d.specialNeedLabels.join(', ') : 'None',
+              ),
+              _detailRow(
+                'Emergency contact',
+                '${d.emergencyName} (${d.emergencyPhone})',
+              ),
+            ],
+    );
+  }
+
+  Widget _detailRow(String label, String value, {Color? valueColor}) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 128,
+            child: Text(label, style: Theme.of(context).textTheme.bodySmall),
+          ),
+          Expanded(
+            child: Text(
+              value.isEmpty ? '-' : value,
+              style: TextStyle(color: valueColor, fontWeight: FontWeight.w600),
+            ),
+          ),
+        ],
       ),
     );
   }

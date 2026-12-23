@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import '../../models/readiness_log_model.dart';
 import '../../models/shelter_model.dart';
 import '../../services/readiness_calculator.dart';
+import '../../services/registration_rules.dart';
 import '../../theme/app_theme.dart';
+import '../../widgets/registration_fields.dart';
 
 Color adminTierColor(String tier) {
   switch (tier) {
@@ -34,12 +36,16 @@ class AdminEditLogSheet extends StatefulWidget {
 class _AdminEditLogSheetState extends State<AdminEditLogSheet> {
   late final TextEditingController _nameController;
   late final TextEditingController _householdController;
+  final RegistrationForm _form = RegistrationForm();
   late int _shelterId;
   late bool _water;
   late bool _food;
   late bool _firstAid;
   late bool _powerbank;
   late bool _docs;
+  // Records made before database version 3 have no registration details.
+  // For those, empty details are allowed (filled-in ones are still checked).
+  late final bool _isOldRecord;
   String? _error;
 
   @override
@@ -48,6 +54,8 @@ class _AdminEditLogSheetState extends State<AdminEditLogSheet> {
     final log = widget.log;
     _nameController = TextEditingController(text: log.userName);
     _householdController = TextEditingController(text: '${log.householdSize}');
+    _form.load(log.details);
+    _isOldRecord = log.details.age == 0;
     _shelterId = log.shelterId;
     _water = log.waterChecked;
     _food = log.foodChecked;
@@ -60,6 +68,7 @@ class _AdminEditLogSheetState extends State<AdminEditLogSheet> {
   void dispose() {
     _nameController.dispose();
     _householdController.dispose();
+    _form.dispose();
     super.dispose();
   }
 
@@ -79,11 +88,24 @@ class _AdminEditLogSheetState extends State<AdminEditLogSheet> {
     final household = int.tryParse(_householdController.text.trim());
 
     if (name.isEmpty) {
-      setState(() => _error = 'Error: Please enter the head of household name.');
+      setState(() => _error = 'Error: Please enter the full name.');
       return;
     }
-    if (household == null || household < 1 || household > 30) {
-      setState(() => _error = 'Error: Household size must be between 1 and 30.');
+    if (name.length > RegistrationRules.maxNameLength) {
+      setState(() => _error =
+          'Error: Name must be at most ${RegistrationRules.maxNameLength} characters.');
+      return;
+    }
+    final formError = _form.validate(isMalay: false, requireAll: !_isOldRecord);
+    if (formError != null) {
+      setState(() => _error = formError);
+      return;
+    }
+    if (household == null ||
+        household < RegistrationRules.minHousehold ||
+        household > RegistrationRules.maxHousehold) {
+      setState(() => _error =
+          'Error: Household size must be between ${RegistrationRules.minHousehold} and ${RegistrationRules.maxHousehold}.');
       return;
     }
 
@@ -101,6 +123,7 @@ class _AdminEditLogSheetState extends State<AdminEditLogSheet> {
       riskTier: ReadinessCalculator.tierFor(score),
       shelterId: _shelterId,
       updatedAt: DateTime.now().toString().substring(0, 16),
+      details: _form.toDetails(),
     );
     Navigator.pop(context, updated);
   }
@@ -142,27 +165,52 @@ class _AdminEditLogSheetState extends State<AdminEditLogSheet> {
               style:
                   textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
             ),
+            if (_isOldRecord) ...[
+              const SizedBox(height: 8),
+              Text(
+                'This record was made before registration details existed. '
+                'You can add them now, or leave them empty.',
+                style: textTheme.bodySmall,
+              ),
+            ],
             const SizedBox(height: 12),
             TextField(
               controller: _nameController,
               decoration: const InputDecoration(
-                labelText: 'Head of Household Name',
+                labelText: 'Full Name',
                 prefixIcon: Icon(Icons.person_outline),
                 border: OutlineInputBorder(),
               ),
             ),
             const SizedBox(height: 12),
+            RegistrationPersonFields(
+              form: _form,
+              isMalay: false,
+              onChanged: () => setState(() {}),
+            ),
+            const FormSectionTitle(
+              text: 'Household',
+              icon: Icons.groups_outlined,
+            ),
             TextField(
               controller: _householdController,
               keyboardType: TextInputType.number,
               onChanged: (_) => setState(() {}),
               decoration: const InputDecoration(
-                labelText: 'Household Size',
+                labelText: 'Household Size (people)',
                 prefixIcon: Icon(Icons.groups_outlined),
                 border: OutlineInputBorder(),
               ),
             ),
-            const SizedBox(height: 12),
+            RegistrationCareFields(
+              form: _form,
+              isMalay: false,
+              onChanged: () => setState(() {}),
+            ),
+            const FormSectionTitle(
+              text: 'Evacuation centre',
+              icon: Icons.location_city_outlined,
+            ),
             DropdownButtonFormField<int>(
               initialValue: shelterExists ? _shelterId : null,
               isExpanded: true,
@@ -184,7 +232,10 @@ class _AdminEditLogSheetState extends State<AdminEditLogSheet> {
                 if (value != null) setState(() => _shelterId = value);
               },
             ),
-            const SizedBox(height: 8),
+            const FormSectionTitle(
+              text: 'Readiness checklist',
+              icon: Icons.checklist_rounded,
+            ),
             _checkTile('Clean drinking water', _water, (v) => _water = v),
             _checkTile('Non-perishable food', _food, (v) => _food = v),
             _checkTile(

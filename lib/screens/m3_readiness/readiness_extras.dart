@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import '../../models/readiness_log_model.dart';
+import '../../services/data_signal.dart';
 import '../../services/database_helper.dart';
 import 'language_store.dart';
 
@@ -45,12 +45,10 @@ class ReadinessExtras extends StatefulWidget {
     super.key,
     required this.isMalay,
     required this.shelterId,
-    required this.logs,
   });
 
   final bool isMalay;
   final int? shelterId;
-  final List<ReadinessLog> logs;
 
   @override
   State<ReadinessExtras> createState() => _ReadinessExtrasState();
@@ -60,6 +58,7 @@ class _ReadinessExtrasState extends State<ReadinessExtras>
     with AutomaticKeepAliveClientMixin {
   LanguageStore? _store;
   List<Map<String, Object?>> _shelters = [];
+  ReadinessStats? _stats;
 
   @override
   bool get wantKeepAlive => true;
@@ -76,17 +75,32 @@ class _ReadinessExtrasState extends State<ReadinessExtras>
   @override
   void initState() {
     super.initState();
+    appDataChanged.addListener(_onDataChanged);
     _load();
+  }
+
+  @override
+  void dispose() {
+    appDataChanged.removeListener(_onDataChanged);
+    super.dispose();
+  }
+
+  // A registration, an admin edit or an admin delete changes the spaces left
+  // and the statistics, so load them again.
+  void _onDataChanged() {
+    if (mounted) _load();
   }
 
   Future<void> _load() async {
     final store = await LanguageStore.getInstance();
     final db = await DatabaseHelper.instance.database;
     final shelters = await db.query('shelters');
+    final stats = await DatabaseHelper.instance.getReadinessStats();
     if (!mounted) return;
     setState(() {
       _store = store;
       _shelters = shelters;
+      _stats = stats;
     });
   }
 
@@ -206,12 +220,10 @@ class _ReadinessExtrasState extends State<ReadinessExtras>
     );
   }
 
+  // Summary numbers only. Personal details are only visible to the admin.
   Widget _statsCard() {
-    final logs = widget.logs;
-    if (logs.isEmpty) return const SizedBox.shrink();
-    final total =
-        logs.map((log) => log.readinessScore).reduce((a, b) => a + b);
-    final ready = logs.where((log) => log.riskTier == 'Ready').length;
+    final stats = _stats;
+    if (stats == null || stats.total == 0) return const SizedBox.shrink();
 
     return Card(
       child: Padding(
@@ -219,10 +231,9 @@ class _ReadinessExtrasState extends State<ReadinessExtras>
         child: Row(
           mainAxisAlignment: MainAxisAlignment.spaceAround,
           children: [
-            _stat('${logs.length}', _t('Records', 'Rekod')),
-            _stat('${(total / logs.length).round()}%',
-                _t('Average', 'Purata')),
-            _stat('$ready', _t('Ready', 'Sedia')),
+            _stat('${stats.total}', _t('Registered', 'Didaftar')),
+            _stat('${stats.average.round()}%', _t('Average', 'Purata')),
+            _stat('${stats.ready}', _t('Ready', 'Sedia')),
           ],
         ),
       ),
