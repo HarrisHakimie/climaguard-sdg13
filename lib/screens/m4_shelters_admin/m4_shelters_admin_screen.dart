@@ -11,6 +11,9 @@ import 'package:url_launcher/url_launcher.dart';
 import 'm4_map_embed_stub.dart'
     if (dart.library.js_interop) 'm4_map_embed_web.dart';
 
+import '../../models/shelter_model.dart' show Shelter;
+import '../../services/data_signal.dart';
+import '../../services/database_helper.dart';
 import '../../theme/app_theme.dart';
 
 enum ShelterStatus { open, limited, full }
@@ -58,6 +61,13 @@ class ReliefShelter {
   final bool isDemo;
   DateTime lastSynced;
 
+  // True for a centre that comes from the ClimaGuard database (the same
+  // centres the Readiness tab registers people into). Its occupied number,
+  // status and agencies are read from the database, never simulated.
+  final bool isRegistered;
+  // People registered through the Readiness tab at this centre.
+  final int registeredPeople;
+
   ReliefShelter({
     required this.id,
     required this.name,
@@ -70,8 +80,56 @@ class ReliefShelter {
     required this.agencies,
     required this.status,
     this.isDemo = false,
+    this.isRegistered = false,
+    this.registeredPeople = 0,
     required this.lastSynced,
   });
+
+  /// Builds the Shelters-tab view of one database shelter.
+  factory ReliefShelter.fromDatabase(Shelter s, {required DateTime syncedAt}) {
+    final agencies = s.agencies
+        .map(_agencyFromKey)
+        .whereType<FrontlinerAgency>()
+        .toList();
+    return ReliefShelter(
+      id: 'DB-${s.shelterId}',
+      name: s.name,
+      district: s.district,
+      // A shelter without coordinates keeps 0,0 (see hasCoordinates).
+      latitude: s.latitude ?? 0,
+      longitude: s.longitude ?? 0,
+      capacity: s.capacity,
+      occupied: s.occupied,
+      contactPhone: s.contactPhone,
+      agencies: agencies,
+      status: _statusFromText(s.status),
+      isRegistered: true,
+      registeredPeople: s.registeredPeople,
+      lastSynced: syncedAt,
+    );
+  }
+
+  // Agency keys in the database: pdrm, bomba, apm, jkm, kkm.
+  static FrontlinerAgency? _agencyFromKey(String key) {
+    for (final agency in FrontlinerAgency.values) {
+      if (agency != FrontlinerAgency.all && agency.name == key) return agency;
+    }
+    return null;
+  }
+
+  // Status text in the database: Open, Limited, Full.
+  static ShelterStatus _statusFromText(String text) {
+    switch (text.toLowerCase()) {
+      case 'full':
+        return ShelterStatus.full;
+      case 'limited':
+        return ShelterStatus.limited;
+      default:
+        return ShelterStatus.open;
+    }
+  }
+
+  bool get hasCoordinates => !(latitude == 0 && longitude == 0);
 
   int get availableSlots => (capacity - occupied).clamp(0, capacity);
 
@@ -126,6 +184,12 @@ class _M4SheltersAdminScreenState extends State<M4SheltersAdminScreen> {
 
   List<FrontlinerUnit> _liveFrontliners = [];
   List<ReliefShelter> _liveShelters = [];
+
+  // Evacuation centres from the ClimaGuard database. These are the same
+  // centres the Readiness tab registers people into, so the numbers tally.
+  List<ReliefShelter> _registeredShelters = [];
+  bool _registeredLoaded = false;
+  String? _registeredError;
 
   static List<FrontlinerUnit> _defaultNationalHotlines() => const [
         FrontlinerUnit(
@@ -205,48 +269,6 @@ class _M4SheltersAdminScreenState extends State<M4SheltersAdminScreen> {
         ),
       ];
 
-  List<ReliefShelter> _buildDemoUniklShelters() {
-    final now = DateTime.now();
-    return [
-      ReliefShelter(
-        id: 'DEMO-UNIKL-01',
-        name: 'UniKL MIIT Dewan & Assembly Hall (Demo)',
-        district: '1016 Jalan Sultan Ismail, KL',
-        latitude: _uniklLat,
-        longitude: _uniklLng,
-        capacity: 250,
-        occupied: 0,
-        contactPhone: '03-2175 4000',
-        agencies: const [
-          FrontlinerAgency.apm,
-          FrontlinerAgency.pdrm,
-          FrontlinerAgency.kkm,
-        ],
-        status: ShelterStatus.open,
-        isDemo: true,
-        lastSynced: now,
-      ),
-      ReliefShelter(
-        id: 'DEMO-UNIKL-02',
-        name: 'Kelab / Dewan Sultan Sulaiman Relief Point (Demo)',
-        district: 'Jalan Dewan Sultan Sulaiman, Kampung Baru, KL',
-        latitude: 3.16216,
-        longitude: 101.70013,
-        capacity: 300,
-        occupied: 0,
-        contactPhone: '03-2698 1100',
-        agencies: const [
-          FrontlinerAgency.jkm,
-          FrontlinerAgency.apm,
-          FrontlinerAgency.bomba,
-        ],
-        status: ShelterStatus.open,
-        isDemo: true,
-        lastSynced: now,
-      ),
-    ];
-  }
-
   /// Active origin used for BOTH distance calculations AND Google Maps directions.
   /// In Demo mode, this locks to Menara UniKL MIIT instead of live house GPS.
   (double, double)? get _activeOrigin {
@@ -291,19 +313,48 @@ class _M4SheltersAdminScreenState extends State<M4SheltersAdminScreen> {
     return inRadius;
   }
 
-  late List<ReliefShelter> _demoShelters = _buildDemoUniklShelters();
-
-  List<ReliefShelter> get _activeShelters =>
-      _demoUniklEnabled ? _demoShelters : _liveShelters;
+  // Registered centres (database) are always listed, in live GPS mode and in
+  // the UniKL demo mode. The unverified OpenStreetMap places are added next to
+  // them in live mode only.
+  List<ReliefShelter> get _activeShelters => [
+        ..._registeredShelters,
+        if (!_demoUniklEnabled) ..._liveShelters,
+      ];
 
   @override
   void initState() {
     super.initState();
+    // Reload when the Readiness tab or the admin panel changes any record,
+    // so both tabs show the same numbers without restarting the app.
+    appDataChanged.addListener(_loadRegisteredShelters);
+    _loadRegisteredShelters();
     _startRealtimeLocationTracking();
+  }
+
+  Future<void> _loadRegisteredShelters() async {
+    try {
+      final rows = await DatabaseHelper.instance.getAllShelters();
+      if (!mounted) return;
+      final now = DateTime.now();
+      setState(() {
+        _registeredShelters = rows
+            .map((s) => ReliefShelter.fromDatabase(s, syncedAt: now))
+            .toList();
+        _registeredLoaded = true;
+        _registeredError = null;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _registeredLoaded = true;
+        _registeredError = 'Could not load registered centres: $e';
+      });
+    }
   }
 
   @override
   void dispose() {
+    appDataChanged.removeListener(_loadRegisteredShelters);
     _positionSub?.cancel();
     _feedTimer?.cancel();
     _radiusDebounce?.cancel();
@@ -705,9 +756,6 @@ out center 150;
       _demoUniklEnabled = !_demoUniklEnabled;
       _agencyFilter = FrontlinerAgency.all;
       _expandedMapId = null;
-      if (_demoUniklEnabled) {
-        _demoShelters = _buildDemoUniklShelters();
-      }
     });
 
     if (!_demoUniklEnabled && _currentPosition != null) {
@@ -725,7 +773,9 @@ out center 150;
     _feedTimer = Timer.periodic(const Duration(seconds: 12), (_) {
       if (!mounted) return;
       setState(() {
-        for (final s in _activeShelters) {
+        // Only the unverified OpenStreetMap places drift. Registered centres
+        // always show the real numbers from the database.
+        for (final s in _liveShelters) {
           s.occupied = (s.occupied + _rng.nextInt(5)).clamp(0, s.capacity);
           s.lastSynced = DateTime.now();
         }
@@ -737,7 +787,7 @@ out center 150;
     _feedTimer?.cancel();
     setState(() {
       _liveFeedEnabled = false;
-      for (final s in _activeShelters) {
+      for (final s in _liveShelters) {
         s.occupied = 0;
         s.lastSynced = DateTime.now();
       }
@@ -800,7 +850,15 @@ out center 150;
     return Geolocator.distanceBetween(origin.$1, origin.$2, lat, lng) / 1000.0;
   }
 
+  /// Distance of a shelter from the active origin, or null when either side
+  /// has no position yet.
+  double? _shelterDistanceKm(ReliefShelter s) =>
+      s.hasCoordinates ? _distanceKm(s.latitude, s.longitude) : null;
+
   ShelterStatus _effectiveStatus(ReliefShelter s) {
+    // Registered centres use the status stored by the database, so this tab
+    // always agrees with the Readiness tab and the admin panel.
+    if (s.isRegistered) return s.status;
     if (s.occupied >= s.capacity) return ShelterStatus.full;
     if (s.occupancyRatio >= 0.85) return ShelterStatus.limited;
     return ShelterStatus.open;
@@ -827,7 +885,9 @@ out center 150;
     final query = _searchQuery.trim().toLowerCase();
     final radiusKm = _radiusKm;
     final items = _activeShelters.where((s) {
-      if (!_demoUniklEnabled && _currentPosition != null) {
+      // The radius slider only filters the unverified nearby places.
+      // Registered centres are always listed, sorted by distance.
+      if (!s.isRegistered && !_demoUniklEnabled && _currentPosition != null) {
         final d = Geolocator.distanceBetween(
               _currentPosition!.latitude,
               _currentPosition!.longitude,
@@ -849,8 +909,8 @@ out center 150;
     }).toList();
 
     items.sort((a, b) {
-      final da = _distanceKm(a.latitude, a.longitude) ?? double.infinity;
-      final db = _distanceKm(b.latitude, b.longitude) ?? double.infinity;
+      final da = _shelterDistanceKm(a) ?? double.infinity;
+      final db = _shelterDistanceKm(b) ?? double.infinity;
       return da.compareTo(db);
     });
     return items;
@@ -882,13 +942,18 @@ out center 150;
   Widget build(BuildContext context) {
     final shelters = _visibleShelters;
     final frontliners = _activeFrontliners;
-    final baseShelters = _activeShelters;
+    // The summary counts the registered centres only, so its numbers are the
+    // same as the Readiness tab. The unverified nearby places (estimated
+    // capacity, no headcount) are not added to these totals.
+    final baseShelters = _registeredShelters;
     final openCount =
         baseShelters.where((s) => _effectiveStatus(s) == ShelterStatus.open).length;
     final totalOccupied =
         baseShelters.fold<int>(0, (sum, s) => sum + s.occupied);
     final totalSlots =
         baseShelters.fold<int>(0, (sum, s) => sum + s.availableSlots);
+    final totalRegistered =
+        baseShelters.fold<int>(0, (sum, s) => sum + s.registeredPeople);
 
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -999,6 +1064,13 @@ out center 150;
                     ],
                   ),
                 ],
+                const SizedBox(height: 6),
+                Text(
+                  'ClimaGuard registered centres: $totalRegistered people '
+                  'registered via the Readiness tab (live from the database)',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 6),
                 Row(
                   children: [
                     Expanded(
@@ -1031,38 +1103,41 @@ out center 150;
                   ),
                 ],
                 const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Icon(
-                      Icons.verified_user_outlined,
-                      size: 16,
-                      color: _liveFeedEnabled
-                          ? Colors.orange.shade700
-                          : ClimaColors.safeGreen,
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        _liveFeedEnabled
-                            ? 'Drill simulation ON (mock headcount drift)'
-                            : 'Standby mode: 0 sheltered',
-                        style: Theme.of(context).textTheme.bodySmall,
+                // The drill only moves the unverified nearby places, which only
+                // exist in live GPS mode. The registered centres never drift.
+                if (!_demoUniklEnabled)
+                  Row(
+                    children: [
+                      Icon(
+                        Icons.verified_user_outlined,
+                        size: 16,
+                        color: _liveFeedEnabled
+                            ? Colors.orange.shade700
+                            : ClimaColors.safeGreen,
                       ),
-                    ),
-                    Switch(
-                      value: _liveFeedEnabled,
-                      onChanged: (v) {
-                        setState(() => _liveFeedEnabled = v);
-                        _startFeedTimer();
-                      },
-                    ),
-                    IconButton(
-                      tooltip: 'Reset to 0 (Standby)',
-                      onPressed: _resetStandbyZero,
-                      icon: const Icon(Icons.restart_alt, size: 20),
-                    ),
-                  ],
-                ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          _liveFeedEnabled
+                              ? 'Drill simulation ON (mock headcount for unverified places only)'
+                              : 'Standby mode: unverified places show 0 sheltered',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ),
+                      Switch(
+                        value: _liveFeedEnabled,
+                        onChanged: (v) {
+                          setState(() => _liveFeedEnabled = v);
+                          _startFeedTimer();
+                        },
+                      ),
+                      IconButton(
+                        tooltip: 'Reset unverified places to 0 (Standby)',
+                        onPressed: _resetStandbyZero,
+                        icon: const Icon(Icons.restart_alt, size: 20),
+                      ),
+                    ],
+                  ),
               ],
             ),
           ),
@@ -1239,30 +1314,44 @@ out center 150;
           ),
         ),
         const SizedBox(height: 12),
+        // Registered centres are shown straight away; the nearby search only
+        // adds more places below them when it finishes.
         if (!_demoUniklEnabled && _isLoadingNearby)
-          const Card(
-            child: Padding(
-              padding: EdgeInsets.all(24),
-              child: Center(child: CircularProgressIndicator()),
+          const Padding(
+            padding: EdgeInsets.only(bottom: 12),
+            child: LinearProgressIndicator(),
+          ),
+        if (_registeredError != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: Card(
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Text(
+                  _registeredError!,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
             ),
-          )
-        else if (shelters.isEmpty)
+          ),
+        if (shelters.isEmpty && _registeredLoaded)
           const Card(
             child: Padding(
               padding: EdgeInsets.all(20),
               child: Center(
                 child: Text(
-                  'No shelters within the selected radius. Try widening the slider or tapping Demo: UniKL MIIT.',
+                  'No shelters match the current search or filters.',
                 ),
               ),
             ),
           )
         else
           ...shelters.map((shelter) {
-            final distance = _distanceKm(shelter.latitude, shelter.longitude);
+            final distance = _shelterDistanceKm(shelter);
             final status = _effectiveStatus(shelter);
             final color = _statusColor(status);
             final showMap = _expandedMapId == shelter.id;
+            final onDuty = shelter.agencies.map(_agencyLabel).join(', ');
 
             return Padding(
               padding: const EdgeInsets.only(bottom: 12),
@@ -1312,7 +1401,9 @@ out center 150;
                                             CrossAxisAlignment.start,
                                         children: [
                                           Text(
-                                            '${shelter.latitude.toStringAsFixed(4)}, ${shelter.longitude.toStringAsFixed(4)}',
+                                            shelter.hasCoordinates
+                                                ? '${shelter.latitude.toStringAsFixed(4)}, ${shelter.longitude.toStringAsFixed(4)}'
+                                                : 'Location not set',
                                             style: const TextStyle(
                                               color: Colors.white,
                                               fontWeight: FontWeight.w700,
@@ -1366,6 +1457,34 @@ out center 150;
                                       style:
                                           Theme.of(context).textTheme.bodySmall,
                                     ),
+                                    const SizedBox(height: 4),
+                                    Row(
+                                      children: [
+                                        Icon(
+                                          shelter.isRegistered
+                                              ? Icons.verified
+                                              : Icons.help_outline,
+                                          size: 14,
+                                          color: shelter.isRegistered
+                                              ? ClimaColors.tealPrimary
+                                              : Colors.grey,
+                                        ),
+                                        const SizedBox(width: 4),
+                                        Flexible(
+                                          child: Text(
+                                            shelter.isRegistered
+                                                ? 'Registered centre (ClimaGuard database)'
+                                                : 'Unverified place (OpenStreetMap) • estimated capacity',
+                                            style: Theme.of(context)
+                                                .textTheme
+                                                .bodySmall
+                                                ?.copyWith(
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
                                   ],
                                 ),
                               ),
@@ -1393,6 +1512,15 @@ out center 150;
                             '${shelter.occupied}/${shelter.capacity} occupied • ${shelter.availableSlots} slots ready • Hotline: ${shelter.contactPhone}',
                             style: Theme.of(context).textTheme.bodySmall,
                           ),
+                          if (shelter.isRegistered) ...[
+                            const SizedBox(height: 4),
+                            Text(
+                              onDuty.isEmpty
+                                  ? '${shelter.registeredPeople} registered via the Readiness tab'
+                                  : '${shelter.registeredPeople} registered via the Readiness tab • On duty: $onDuty',
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          ],
                           const SizedBox(height: 10),
                           Align(
                             alignment: Alignment.centerRight,
@@ -1400,6 +1528,8 @@ out center 150;
                               onPressed: () => _openDirections(
                                 destLat: shelter.latitude,
                                 destLng: shelter.longitude,
+                                fallbackQuery:
+                                    '${shelter.name}, ${shelter.district}',
                                 label: shelter.name,
                               ),
                               icon: const Icon(Icons.directions, size: 18),
@@ -1454,3 +1584,4 @@ class _SummaryBox extends StatelessWidget {
     );
   }
 }
+// END OF FILE
