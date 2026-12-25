@@ -1,8 +1,13 @@
 import 'package:flutter/material.dart';
+import 'services/db_init_stub.dart'
+    if (dart.library.js_interop) 'services/db_init_web.dart';
 import 'theme/app_theme.dart';
 import 'widgets/app_shell.dart';
 
-void main() {
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  // Web: switch sqflite to SQLite for the browser. Other platforms: no-op.
+  await initDatabaseFactory();
   runApp(const ClimaGuardApp());
 }
 
