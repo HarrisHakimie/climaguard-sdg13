@@ -25,6 +25,10 @@ class DatabaseHelper {
   // same time (all four tabs start together) never open or upgrade it twice.
   static Future<Database>? _opening;
 
+  // Version 4:
+  //   - two more sample shelters near UniKL MIIT (the old demo shelters of the
+  //     Shelters tab), so the Readiness tab and the Shelters tab use the same
+  //     14 centres and the numbers always tally
   // Version 3:
   //   - registration details on every record (age, gender, role in the
   //     household, phone, medical details, emergency contact, special needs)
@@ -35,7 +39,7 @@ class DatabaseHelper {
   // Version 2: shelter CRUD and GPS coordinates.
   // Raise this number whenever the schema or sample data changes, and add a
   // step to _upgradeDB so existing phones keep their data.
-  static const int _dbVersion = 3;
+  static const int _dbVersion = 4;
 
   DatabaseHelper._init();
 
@@ -217,6 +221,17 @@ class DatabaseHelper {
       // Count the people who already registered before this upgrade.
       await _recalcShelters(db, '1 = 1');
     }
+
+    if (oldVersion < 4) {
+      // Only the two new sample shelters are added. A shelter that an admin
+      // deleted earlier is not brought back, and nothing is overwritten.
+      final newSamples = _sampleShelters.sublist(_firstVersion4Sample);
+      for (final sample in newSamples) {
+        await _insertSampleIfMissing(db, sample, withBase: true);
+      }
+      await _seedAgencies(db, newSamples);
+      await _recalcShelters(db, '1 = 1');
+    }
   }
 
   // ---------- Occupancy rules (done by the database) ----------
@@ -272,7 +287,8 @@ class DatabaseHelper {
   }
 
   // ---------- Sample data ----------
-  // 12 sample evacuation centres around Ampang, Cheras and KL.
+  // 14 sample evacuation centres around Ampang, Cheras and KL (the last two
+  // are near UniKL MIIT, used for the demo).
   // They are sample data for testing and screenshots: names, coordinates and
   // phone numbers are not official. base_occupied = people already inside
   // before anyone registers in the app. agencies = frontliner units on duty
@@ -398,7 +414,31 @@ class DatabaseHelper {
       'longitude': 101.7078,
       'agencies': ['pdrm', 'bomba', 'jkm', 'kkm'],
     },
+    // ----- added in version 4 (see _firstVersion4Sample) -----
+    {
+      'name': 'UniKL MIIT Dewan & Assembly Hall',
+      'district': '1016 Jalan Sultan Ismail, KL',
+      'capacity': 250,
+      'base_occupied': 0,
+      'contact_phone': '03-2175 4000',
+      'latitude': 3.15933,
+      'longitude': 101.70137,
+      'agencies': ['apm', 'pdrm', 'kkm'],
+    },
+    {
+      'name': 'Dewan Sultan Sulaiman Relief Point',
+      'district': 'Kampung Baru, KL',
+      'capacity': 300,
+      'base_occupied': 0,
+      'contact_phone': '03-2698 1100',
+      'latitude': 3.16216,
+      'longitude': 101.70013,
+      'agencies': ['jkm', 'apm', 'bomba'],
+    },
   ];
+
+  // Position in _sampleShelters of the first shelter added in version 4.
+  static const int _firstVersion4Sample = 12;
 
   // Status rule (same as the Shelters tab):
   // Full when no space left, Limited from 85% occupied, otherwise Open.
@@ -446,8 +486,11 @@ class DatabaseHelper {
     );
   }
 
-  Future<void> _seedAgencies(DatabaseExecutor db) async {
-    for (final sample in _sampleShelters) {
+  Future<void> _seedAgencies(
+    DatabaseExecutor db, [
+    List<Map<String, Object>>? samples,
+  ]) async {
+    for (final sample in samples ?? _sampleShelters) {
       final agencies = List<String>.from(sample['agencies'] as List);
       for (final agency in agencies) {
         await db.rawInsert(
