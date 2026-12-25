@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:path/path.dart';
 import 'package:sqflite/sqflite.dart';
 import '../models/readiness_log_model.dart';
@@ -18,6 +20,33 @@ class ReadinessStats {
   });
 }
 
+// Changes made on this device that the shared database does not have yet.
+class SyncChanges {
+  final List<Map<String, Object?>> shelters;
+  final List<Map<String, Object?>> logs;
+  final List<String> deletedShelters;
+  final List<String> deletedLogs;
+  // dirty value of every row when it was read, by sync_id
+  final Map<String, int> shelterDirty;
+  final Map<String, int> logDirty;
+
+  const SyncChanges({
+    required this.shelters,
+    required this.logs,
+    required this.deletedShelters,
+    required this.deletedLogs,
+    required this.shelterDirty,
+    required this.logDirty,
+  });
+
+  Map<String, Object?> toJson() => {
+        'shelters': shelters,
+        'logs': logs,
+        'deleted_shelters': deletedShelters,
+        'deleted_logs': deletedLogs,
+      };
+}
+
 class DatabaseHelper {
   static final DatabaseHelper instance = DatabaseHelper._init();
   static Database? _database;
@@ -25,6 +54,13 @@ class DatabaseHelper {
   // same time (all four tabs start together) never open or upgrade it twice.
   static Future<Database>? _opening;
 
+  // Called after every change made on this device (set by SyncService)
+  static void Function()? onLocalChange;
+
+  // Version 5:
+  //   - sync_id (the same id on every device) and dirty (not sent yet) on
+  //     shelters and readiness_logs, plus the sync_deletes and sync_state
+  //     tables, for the shared MySQL database (see sync_service.dart)
   // Version 4:
   //   - two more sample shelters near UniKL MIIT (the old demo shelters of the
   //     Shelters tab), so the Readiness tab and the Shelters tab use the same
@@ -39,7 +75,7 @@ class DatabaseHelper {
   // Version 2: shelter CRUD and GPS coordinates.
   // Raise this number whenever the schema or sample data changes, and add a
   // step to _upgradeDB so existing phones keep their data.
-  static const int _dbVersion = 4;
+  static const int _dbVersion = 5;
 
   DatabaseHelper._init();
 
@@ -89,6 +125,15 @@ class DatabaseHelper {
     'special_elderly INTEGER NOT NULL DEFAULT 0',
   ];
 
+  // Columns added to shelters and readiness_logs in version 5.
+  //   dirty = 0   the shared database has this row
+  //   dirty > 0   changed on this device, still has to be sent
+  //   dirty = -1  sample data, only sent when the shared database is empty
+  static const List<String> _syncColumnDefs = [
+    "sync_id TEXT NOT NULL DEFAULT ''",
+    'dirty INTEGER NOT NULL DEFAULT 0',
+  ];
+
   Future<void> _createDB(Database db, int version) async {
     // 1. Evacuation centres (shelters)
     await db.execute('''
@@ -102,7 +147,8 @@ class DatabaseHelper {
         contact_phone TEXT NOT NULL,
         status TEXT NOT NULL,
         latitude REAL,
-        longitude REAL
+        longitude REAL,
+        ${_syncColumnDefs.join(',\n        ')}
       )
     ''');
 
@@ -122,6 +168,7 @@ class DatabaseHelper {
         shelter_id INTEGER NOT NULL,
         updated_at TEXT NOT NULL,
         ${_detailColumnDefs.join(',\n        ')},
+        ${_syncColumnDefs.join(',\n        ')},
         FOREIGN KEY (shelter_id) REFERENCES shelters (shelter_id) ON DELETE CASCADE
       )
     ''');
@@ -156,6 +203,73 @@ class DatabaseHelper {
     await _createTriggers(db);
 
     await _seedInitialData(db);
+
+    // 6. Sync with the shared database
+    await _createSyncTables(db);
+    await _assignSyncIds(db);
+  }
+
+  Future<void> _createSyncTables(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sync_deletes (
+        table_name TEXT NOT NULL,
+        sync_id TEXT NOT NULL,
+        PRIMARY KEY (table_name, sync_id)
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sync_state (
+        name TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )
+    ''');
+  }
+
+  static String _newSyncId() {
+    final random = Random.secure();
+    return List.generate(
+      16,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+  }
+
+  // Gives every row without a sync_id its id. Sample rows get the same id on
+  // every device, so they are never doubled in the shared database.
+  Future<void> _assignSyncIds(DatabaseExecutor db) async {
+    final sampleNames = {for (final s in _sampleShelters) s['name'] as String};
+    final shelters = await db.query('shelters', orderBy: 'shelter_id ASC');
+    for (final row in shelters) {
+      final isSample = sampleNames.remove(row['name']);
+      final slug = (row['name'] as String)
+          .toLowerCase()
+          .replaceAll(RegExp('[^a-z0-9]+'), '-');
+      await db.update(
+        'shelters',
+        {
+          'sync_id': isSample ? 'sample-$slug' : _newSyncId(),
+          'dirty': isSample ? -1 : 1,
+        },
+        where: 'shelter_id = ?',
+        whereArgs: [row['shelter_id']],
+      );
+    }
+    final logs = await db.query('readiness_logs', orderBy: 'log_id ASC');
+    var sampleFound = false;
+    for (final row in logs) {
+      final isSample = !sampleFound &&
+          row['user_name'] == _sampleLogName &&
+          row['updated_at'] == _sampleLogTime;
+      sampleFound = sampleFound || isSample;
+      await db.update(
+        'readiness_logs',
+        {
+          'sync_id': isSample ? 'sample-registration' : _newSyncId(),
+          'dirty': isSample ? -1 : 1,
+        },
+        where: 'log_id = ?',
+        whereArgs: [row['log_id']],
+      );
+    }
   }
 
   Future<void> _createAgencyTable(DatabaseExecutor db) async {
@@ -231,6 +345,15 @@ class DatabaseHelper {
       }
       await _seedAgencies(db, newSamples);
       await _recalcShelters(db, '1 = 1');
+    }
+
+    if (oldVersion < 5) {
+      for (final definition in _syncColumnDefs) {
+        await db.execute('ALTER TABLE shelters ADD COLUMN $definition');
+        await db.execute('ALTER TABLE readiness_logs ADD COLUMN $definition');
+      }
+      await _createSyncTables(db);
+      await _assignSyncIds(db);
     }
   }
 
@@ -440,6 +563,10 @@ class DatabaseHelper {
   // Position in _sampleShelters of the first shelter added in version 4.
   static const int _firstVersion4Sample = 12;
 
+  // The one sample registration (see _seedInitialData)
+  static const String _sampleLogName = 'Aiman Hakim';
+  static const String _sampleLogTime = '2026-12-16 05:00';
+
   // Status rule (same as the Shelters tab):
   // Full when no space left, Limited from 85% occupied, otherwise Open.
   static String shelterStatusFor(int capacity, int occupied) {
@@ -525,7 +652,7 @@ class DatabaseHelper {
 
     // One sample registration (the trigger adds its 4 people to shelter 2)
     final sampleLog = ReadinessLog(
-      userName: 'Aiman Hakim',
+      userName: _sampleLogName,
       householdSize: 4,
       waterChecked: true,
       foodChecked: true,
@@ -535,7 +662,7 @@ class DatabaseHelper {
       readinessScore: 80.0,
       riskTier: 'Ready',
       shelterId: 2,
-      updatedAt: '2026-12-16 05:00',
+      updatedAt: _sampleLogTime,
       details: const RegistrationDetails(
         age: 38,
         gender: 'Male',
@@ -614,7 +741,11 @@ class DatabaseHelper {
     map.remove('shelter_id');
     map['occupied'] = shelter.baseOccupied;
     map['status'] = shelterStatusFor(shelter.capacity, shelter.baseOccupied);
-    return await db.insert('shelters', map);
+    map['sync_id'] = _newSyncId();
+    map['dirty'] = 1;
+    final id = await db.insert('shelters', map);
+    onLocalChange?.call();
+    return id;
   }
 
   // UPDATE a shelter. Returns how many rows changed (1 = success).
@@ -630,7 +761,7 @@ class DatabaseHelper {
     final map = shelter.toMap();
     map.remove('occupied');
     map.remove('status');
-    return await db.transaction<int>((txn) async {
+    final changed = await db.transaction<int>((txn) async {
       final changed = await txn.update(
         'shelters',
         map,
@@ -638,8 +769,11 @@ class DatabaseHelper {
         whereArgs: [shelter.shelterId],
       );
       await _recalcShelters(txn, 'shelter_id = ${shelter.shelterId}');
+      await _markDirty(txn, 'shelters', 'shelter_id', shelter.shelterId!);
       return changed;
     });
+    onLocalChange?.call();
+    return changed;
   }
 
   // How many readiness records use this shelter
@@ -664,6 +798,8 @@ class DatabaseHelper {
 
     var deleted = 0;
     await db.transaction((txn) async {
+      // The server deletes the records of a deleted shelter by itself.
+      await _rememberDelete(txn, 'shelters', 'shelter_id', shelterId);
       await txn.delete(
         'readiness_logs',
         where: 'shelter_id = ?',
@@ -675,6 +811,7 @@ class DatabaseHelper {
         whereArgs: [shelterId],
       );
     });
+    onLocalChange?.call();
     return deleted > 0;
   }
 
@@ -713,10 +850,16 @@ class DatabaseHelper {
   Future<int> insertReadinessLog(ReadinessLog log) async {
     _validateLog(log);
     final db = await instance.database;
-    return await db.transaction<int>((txn) async {
+    final id = await db.transaction<int>((txn) async {
       await _assertSpace(txn, log.shelterId, log.householdSize);
-      return await txn.insert('readiness_logs', log.toMap());
+      return await txn.insert('readiness_logs', {
+        ...log.toMap(),
+        'sync_id': _newSyncId(),
+        'dirty': 1,
+      });
     });
+    onLocalChange?.call();
+    return id;
   }
 
   // READ all registrations (admin panel)
@@ -759,7 +902,7 @@ class DatabaseHelper {
     }
     _validateLog(log);
     final db = await instance.database;
-    return await db.transaction<int>((txn) async {
+    final changed = await db.transaction<int>((txn) async {
       final old = await txn.query(
         'readiness_logs',
         columns: ['shelter_id', 'household_size'],
@@ -780,23 +923,32 @@ class DatabaseHelper {
         );
       }
 
-      return await txn.update(
+      final changed = await txn.update(
         'readiness_logs',
         log.toMap(),
         where: 'log_id = ?',
         whereArgs: [log.logId],
       );
+      await _markDirty(txn, 'readiness_logs', 'log_id', log.logId!);
+      return changed;
     });
+    onLocalChange?.call();
+    return changed;
   }
 
   // DELETE a registration (the trigger gives the space back to the shelter)
   Future<int> deleteReadinessLog(int logId) async {
     final db = await instance.database;
-    return await db.delete(
-      'readiness_logs',
-      where: 'log_id = ?',
-      whereArgs: [logId],
-    );
+    final deleted = await db.transaction<int>((txn) async {
+      await _rememberDelete(txn, 'readiness_logs', 'log_id', logId);
+      return await txn.delete(
+        'readiness_logs',
+        where: 'log_id = ?',
+        whereArgs: [logId],
+      );
+    });
+    onLocalChange?.call();
+    return deleted;
   }
 
   // Throws when the shelter does not exist or has less free space than
@@ -889,6 +1041,269 @@ class DatabaseHelper {
       throw ArgumentError('Each note must be at most '
           '${RegistrationRules.maxNoteLength} characters.');
     }
+  }
+
+  // ==================== SYNC WITH THE SHARED DATABASE ====================
+
+  static const List<String> _sharedShelterColumns = [
+    'name',
+    'district',
+    'capacity',
+    'base_occupied',
+    'contact_phone',
+    'latitude',
+    'longitude',
+  ];
+
+  // Every column of a record except its local ids. shelter_id is different
+  // on every device, so the shared database uses the sync_id of the shelter.
+  static final List<String> _sharedLogColumns = [
+    'user_name',
+    'household_size',
+    'water_checked',
+    'food_checked',
+    'first_aid_checked',
+    'powerbank_checked',
+    'docs_checked',
+    'readiness_score',
+    'risk_tier',
+    'updated_at',
+    ...const RegistrationDetails().toMap().keys,
+  ];
+
+  Future<void> _markDirty(
+    DatabaseExecutor db,
+    String table,
+    String idColumn,
+    int id,
+  ) =>
+      db.execute('UPDATE $table SET dirty = MAX(dirty, 0) + 1 '
+          'WHERE $idColumn = $id');
+
+  Future<void> _rememberDelete(
+    DatabaseExecutor db,
+    String table,
+    String idColumn,
+    int id,
+  ) =>
+      db.execute('INSERT OR IGNORE INTO sync_deletes (table_name, sync_id) '
+          "SELECT '$table', sync_id FROM $table WHERE $idColumn = $id");
+
+  // Reads what the shared database does not have yet. With everything: true
+  // it reads all rows, to fill an empty shared database.
+  Future<SyncChanges> readSyncChanges({bool everything = false}) async {
+    final db = await instance.database;
+    return await db.transaction((txn) async {
+      final shelters = await txn.query(
+        'shelters',
+        where: everything ? null : 'dirty > 0',
+      );
+      final logs = await txn.rawQuery('''
+        SELECT l.*, s.sync_id AS shelter_sync_id
+        FROM readiness_logs l
+        INNER JOIN shelters s ON s.shelter_id = l.shelter_id
+        WHERE ${everything ? '1 = 1' : 'l.dirty > 0'}
+      ''');
+      final deletes = await txn.query('sync_deletes');
+      final agencies = await _agencyTexts(txn);
+      List<String> deleted(String table) => [
+            for (final row in deletes)
+              if (row['table_name'] == table) row['sync_id'] as String,
+          ];
+      return SyncChanges(
+        shelters: [
+          for (final row in shelters)
+            {
+              'sync_id': row['sync_id'],
+              for (final column in _sharedShelterColumns) column: row[column],
+              'agencies': agencies[row['shelter_id']] ?? '',
+            },
+        ],
+        logs: [
+          for (final row in logs)
+            {
+              'sync_id': row['sync_id'],
+              'shelter_sync_id': row['shelter_sync_id'],
+              for (final column in _sharedLogColumns) column: row[column],
+            },
+        ],
+        deletedShelters: deleted('shelters'),
+        deletedLogs: deleted('readiness_logs'),
+        shelterDirty: {
+          for (final row in shelters)
+            row['sync_id'] as String: row['dirty'] as int,
+        },
+        logDirty: {
+          for (final row in logs) row['sync_id'] as String: row['dirty'] as int,
+        },
+      );
+    });
+  }
+
+  // Agencies of every shelter as one text, for example "bomba,pdrm"
+  Future<Map<int, String>> _agencyTexts(DatabaseExecutor db) async {
+    final rows = await db.query(
+      'shelter_agencies',
+      orderBy: 'shelter_id ASC, agency ASC',
+    );
+    final result = <int, String>{};
+    for (final row in rows) {
+      final id = row['shelter_id'] as int;
+      final agency = row['agency'] as String;
+      result[id] = result.containsKey(id) ? '${result[id]},$agency' : agency;
+    }
+    return result;
+  }
+
+  // The server has these changes now. A row that was edited again in the
+  // meantime has a higher dirty value and stays marked.
+  Future<void> markSyncSent(SyncChanges changes) async {
+    final db = await instance.database;
+    await db.transaction((txn) async {
+      for (final (table, rows) in [
+        ('shelters', changes.shelterDirty),
+        ('readiness_logs', changes.logDirty),
+      ]) {
+        for (final entry in rows.entries) {
+          await txn.update(
+            table,
+            {'dirty': 0},
+            where: 'sync_id = ? AND dirty = ?',
+            whereArgs: [entry.key, entry.value],
+          );
+        }
+      }
+      for (final (table, ids) in [
+        ('shelters', changes.deletedShelters),
+        ('readiness_logs', changes.deletedLogs),
+      ]) {
+        for (final id in ids) {
+          await txn.delete(
+            'sync_deletes',
+            where: 'table_name = ? AND sync_id = ?',
+            whereArgs: [table, id],
+          );
+        }
+      }
+    });
+  }
+
+  // Makes this device the same as the shared database. Rows that were
+  // changed or deleted here and not sent yet are left alone.
+  // Returns true when something changed.
+  Future<bool> applySharedData(
+    List<Map<String, Object?>> shelters,
+    List<Map<String, Object?>> logs,
+  ) async {
+    final db = await instance.database;
+    return await db.transaction<bool>((txn) async {
+      var changed = false;
+      final waiting = {
+        for (final row in await txn.query('sync_deletes'))
+          '${row['table_name']}/${row['sync_id']}',
+      };
+
+      // 1. Shelters
+      final localShelters = {
+        for (final row in await txn.query('shelters'))
+          row['sync_id'] as String: row,
+      };
+      final agencies = await _agencyTexts(txn);
+      final shelterIds = <String, int>{};
+      for (final row in shelters) {
+        final syncId = row['sync_id'] as String;
+        if (waiting.contains('shelters/$syncId')) continue;
+        final local = localShelters.remove(syncId);
+        if (local != null) shelterIds[syncId] = local['shelter_id'] as int;
+        if (local != null && (local['dirty'] as int) > 0) continue;
+
+        final same = local != null &&
+            _sharedShelterColumns.every((c) => local[c] == row[c]) &&
+            (agencies[local['shelter_id']] ?? '') == row['agencies'];
+        if (same) continue;
+        changed = true;
+
+        final values = {
+          for (final column in _sharedShelterColumns) column: row[column],
+          'dirty': 0,
+        };
+        final int id;
+        if (local == null) {
+          id = await txn.insert('shelters', {
+            ...values,
+            'sync_id': syncId,
+            'occupied': row['base_occupied'],
+            'status': 'Open',
+          });
+          shelterIds[syncId] = id;
+        } else {
+          id = local['shelter_id'] as int;
+          await txn.update('shelters', values,
+              where: 'shelter_id = ?', whereArgs: [id]);
+        }
+        await txn.delete('shelter_agencies',
+            where: 'shelter_id = ?', whereArgs: [id]);
+        for (final agency in (row['agencies'] as String).split(',')) {
+          if (agency.isEmpty) continue;
+          await txn.insert(
+            'shelter_agencies',
+            {'shelter_id': id, 'agency': agency},
+            conflictAlgorithm: ConflictAlgorithm.ignore,
+          );
+        }
+        await _recalcShelters(txn, 'shelter_id = $id');
+      }
+      for (final row in localShelters.values) {
+        // Deleted on another device
+        if ((row['dirty'] as int) > 0) continue;
+        changed = true;
+        await txn.delete('readiness_logs',
+            where: 'shelter_id = ?', whereArgs: [row['shelter_id']]);
+        await txn.delete('shelters',
+            where: 'shelter_id = ?', whereArgs: [row['shelter_id']]);
+      }
+
+      // 2. Registrations (the triggers keep the occupied numbers correct)
+      final localLogs = {
+        for (final row in await txn.query('readiness_logs'))
+          row['sync_id'] as String: row,
+      };
+      for (final row in logs) {
+        final syncId = row['sync_id'] as String;
+        final shelterId = shelterIds[row['shelter_sync_id']];
+        final local = localLogs.remove(syncId);
+        if (shelterId == null || waiting.contains('readiness_logs/$syncId')) {
+          continue;
+        }
+        if (local != null && (local['dirty'] as int) > 0) continue;
+
+        final same = local != null &&
+            local['shelter_id'] == shelterId &&
+            _sharedLogColumns.every((c) => local[c] == row[c]);
+        if (same) continue;
+        changed = true;
+
+        final values = {
+          for (final column in _sharedLogColumns) column: row[column],
+          'shelter_id': shelterId,
+          'dirty': 0,
+        };
+        if (local == null) {
+          await txn.insert('readiness_logs', {...values, 'sync_id': syncId});
+        } else {
+          await txn.update('readiness_logs', values,
+              where: 'log_id = ?', whereArgs: [local['log_id']]);
+        }
+      }
+      for (final row in localLogs.values) {
+        // Deleted on another device
+        if ((row['dirty'] as int) > 0) continue;
+        changed = true;
+        await txn.delete('readiness_logs',
+            where: 'log_id = ?', whereArgs: [row['log_id']]);
+      }
+      return changed;
+    });
   }
 
   // ==================== CRUD: ALERTS ====================

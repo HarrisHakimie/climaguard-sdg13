@@ -5,6 +5,7 @@ import '../screens/m3_readiness/m3_readiness_screen.dart';
 import '../screens/m4_shelters_admin/m4_shelters_admin_screen.dart';
 import '../theme/app_theme.dart';
 import '../screens/admin/admin_gate.dart';
+import 'sync_button.dart';
 
 class AppShell extends StatefulWidget {
   final ThemeMode themeMode;
@@ -50,6 +51,7 @@ class _AppShellState extends State<AppShell> {
           style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 18),
         ),
         actions: [
+          const SyncButton(),
           IconButton(
             tooltip: 'Admin',
             icon: const Icon(Icons.admin_panel_settings_rounded),
